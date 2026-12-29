@@ -1,0 +1,6 @@
+#!/bin/sh
+# Clang wrapper for Blood native UI builds (BLOOD_CC). Points at the wgpu-native v29 unpacked in ~/.local.
+# Blood's config probe is `-v [--target=...]`: linker flags would turn it into a link with no inputs and fail.
+prefix="$HOME/.local/wgpu-native"
+[ "$1" = "-v" ] && [ "$#" -le 2 ] && exec clang "$@"
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"

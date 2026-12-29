@@ -1,0 +1,43 @@
+/// Vein: a GPU terminal for agents and code (`vein.main`, `namespace vein`), derived from Blood's
+/// `apps/bterm` at v0.0.26. See `../LICENSE` and `../vendor/PATCHES.md`.
+Package {
+    name: "vein"
+    version: "0.1.0"
+    src: "."
+    entry: "vein.main"
+    deps: [
+        Dep { name: "ui.terminal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.desktop", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "vt" }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+    ]
+    // No C sources of its own: FFI layers come from the vendored `ui`, `ui.terminal` and
+    // `ui.desktop`, from `pty`, and from `std.os.Libc`.
+    ffi: Ffi {
+        symbols: [
+            "blood_ui_post_event",
+            "blood_win_hwnd_for_host",
+            "blood_win_set_titlebar",
+            "blood_linux_wake_ui",
+            "blood_linux_prewarm",
+            "blood_linux_activate_window",
+            "blood_linux_notify",
+            "blood_linux_monospace_families",
+            "blood_linux_family_weights",
+            "inotify_init1",
+            "inotify_add_watch",
+            "AttachConsole",
+            "GetStdHandle",
+            "SetStdHandle",
+        ]
+        windows: Link {
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

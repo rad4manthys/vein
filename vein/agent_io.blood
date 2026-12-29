@@ -1,0 +1,647 @@
+/// Agent events in and out: the `--agent-event` hook command, the pane's environment and the
+/// `claude` launch shim. See `docs/AGENT-EVENTS.md`.
+namespace vein
+
+/// Hook input beyond this is not read; nor is input that takes longer than a second.
+priv const AGENT_MAX_INPUT: u64 = 67_108_864u64
+priv const AGENT_READ_NS: u64 = 1_000_000_000u64
+/// The longest key or value the scan keeps.
+priv const AGENT_MAX_WORD: u64 = 128u64
+
+/// A streaming scan of one JSON object that keeps five fields and nothing else: hook input is
+/// untrusted and can be megabytes.
+priv struct AgentScan {
+    priv depth: u64 = 0u64,
+    /// Bit `d` set: the container at depth `d` (below 64) is an object.
+    priv objects: u64 = 0u64,
+    priv in_string: bool = false,
+    priv escaped: bool = false,
+    /// The string held an escape or ran past the limit, so it matches nothing.
+    priv spoiled: bool = false,
+    priv want_key: bool = false,
+    priv word: std.bytes.Bytes,
+    /// The last key at depth 1, and inside `background_tasks`.
+    priv key: str = "",
+    priv task_key: str = "",
+    priv session: str = "",
+    priv tool: str = "",
+    priv agent_id: str = "",
+    priv notification: str = "",
+    /// A background task other than a shell or a monitor is in flight.
+    priv busy: bool = false,
+}
+
+priv fn agent_scan_new() -> AgentScan {
+    AgentScan { word: std.bytes.Bytes.new() }
+}
+
+priv fn agent_scan_string_end(mut s: AgentScan) {
+    let word: str = if s.spoiled { "" } else { s.word.clone().into_str_lossy() }
+    if s.want_key {
+        if s.depth == 1u64 {
+            s.key = move word
+        } else if s.depth == 3u64 {
+            s.task_key = move word
+        }
+    } else if s.depth == 1u64 {
+        if s.key == "session_id" {
+            s.session = move word
+        } else if s.key == "agent_id" {
+            s.agent_id = move word
+        } else if s.key == "tool_name" {
+            s.tool = move word
+        } else if s.key == "notification_type" {
+            s.notification = move word
+        }
+    } else if s.depth == 3u64 && s.key == "background_tasks" && s.task_key == "type" {
+        if word != "shell" && word != "monitor" {
+            s.busy = true
+        }
+    }
+}
+
+priv fn agent_scan(mut s: AgentScan, chunk: [u8]) {
+    for b in chunk {
+        if s.in_string {
+            if s.escaped {
+                s.escaped = false
+            } else if b == '\\' {
+                s.escaped = true
+                s.spoiled = true
+            } else if b == '"' {
+                s.in_string = false
+                agent_scan_string_end(mut s)
+            } else if s.word.len() < AGENT_MAX_WORD {
+                s.word.push_byte(b)
+            } else {
+                s.spoiled = true
+            }
+        } else if b == '"' {
+            s.in_string = true
+            s.spoiled = false
+            s.word.clear()
+        } else if b == '{' || b == '[' {
+            s.depth += 1u64
+            if s.depth < 64u64 {
+                let bit: u64 = 1u64 << s.depth
+                s.objects = if b == '{' { s.objects | bit } else { s.objects & (0xFFFF_FFFF_FFFF_FFFFu64 ^ bit) }
+            }
+            s.want_key = b == '{'
+        } else if b == '}' || b == ']' {
+            s.depth = s.depth.saturating_sub(1u64)
+            s.want_key = false
+        } else if b == ':' {
+            s.want_key = false
+        } else if b == ',' {
+            s.want_key = s.depth < 64u64 && (s.objects & (1u64 << s.depth)) != 0u64
+        }
+    }
+}
+
+/// Reads the hook's input to its end, so the writer never sees a broken pipe. False when it could
+/// not be read at all.
+priv fn agent_read_input(mut scan: AgentScan) -> bool needs { std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let deadline: u64 = std.sys.Clock.now().saturating_add(AGENT_READ_NS)
+    try {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = dm_close_quiet(mut poller) }
+        // A regular file cannot be polled; it never blocks either.
+        let polled: bool = vs_watch(mut poller, 0i32, 1u64)
+        let chunk: buf<u8> = std.buf.filled<u8>(65_536u64, 0u8)
+        let total: u64 = 0u64
+        while total < AGENT_MAX_INPUT {
+            if polled && !vs_wait_fd(mut poller, deadline) {
+                break
+            }
+            if std.sys.Clock.now() >= deadline {
+                break
+            }
+            let fd: std.os.Fd = std.os.from_raw(0i32)
+            let got: u64 = try {
+                std.os.read(fd, mut std.buf.slice_mut<u8>(mut chunk, 0u64, 65_536u64))?
+            } catch {
+                std.os.Errno { .. } => 0u64,
+            }
+            let _ = std.os.into_raw(move fd)
+            if got == 0u64 {
+                break
+            }
+            total += got
+            agent_scan(mut scan, std.buf.slice<u8>(chunk, 0u64, got))
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Where a `--agent-event` command line says to send what.
+priv fn agent_event_from_args(words: [str], mut scan: AgentScan, at_ns: u64) -> Option<VsAgentEvent>
+    needs { std.sys.Poll, std.sys.Clock, std.os.Libc }
+{
+    // words: --agent-event AGENT (EVENT | --state STATE [--session ID])
+    if words.len < 3u64 {
+        return .None
+    }
+    let agent: str = words[1u64].clone()
+    let session: str = ""
+    let state: AgentState = AgentState.Off
+    let end: bool = false
+    let cue: AgentCue = AgentCue.Plain
+    let asker: u64 = 0u64
+    if words[2u64] == "--state" {
+        if words.len < 4u64 {
+            return .None
+        }
+        let .Some(named) = agent_state_from_name(words[3u64]) else { return .None }
+        state = named
+        end = named == .Off
+        if words.len >= 6u64 && words[4u64] == "--session" {
+            session = words[5u64].clone()
+        }
+    } else {
+        let event: str = words[2u64].clone()
+        if !agent_read_input(mut scan) {
+            return .None
+        }
+        let detail: str = if event == "Notification" { scan.notification.clone() } else { scan.tool.clone() }
+        let .Some(asked) = agent_claude_state(event, detail, scan.busy) else { return .None }
+        state = asked.0
+        end = asked.1
+        cue = agent_claude_cue(event, detail)
+        if cue == .AskPermission || cue == .AskQuestion || cue == .Completion {
+            asker = agent_asker(scan.agent_id, scan.tool)
+        }
+        session = scan.session.clone()
+    }
+    let owner: str = "${agent}:${session}"
+    if owner.len() > VS_MAX_OWNER {
+        return .None
+    }
+    .Some(VsAgentEvent { token: "", at_ns, state, end, owner, cue, asker })
+}
+
+/// The hook command. It prints nothing and always succeeds: a hook's output can reach the model
+/// and its failure the user. Outside Vein it does nothing.
+priv fn bt_agent_hook(words: [str]) needs { std.sys.Env, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let at_ns: u64 = std.sys.Clock.now()
+    let .Some(socket) = std.sys.Env.var_non_empty("VEIN_AGENT_SOCKET") else { return }
+    let .Some(token) = std.sys.Env.var_non_empty("VEIN_PANE") else { return }
+    let scan: AgentScan = agent_scan_new()
+    let .Some(event) = agent_event_from_args(words, mut scan, at_ns) else { return }
+    event.token = move token
+    let .Some(fd) = vs_connect_path(socket) else { return }
+    let frame: std.bytes.Bytes = vs_encode_agent(event)
+    if frame.len() <= 4u64 + VS_MAX_AGENT {
+        let _ = vs_send(fd, frame.view_of())
+    }
+    vs_close_fd(fd)
+}
+
+/// What a pane's shell is told about agents.
+priv struct BtAgentEnv {
+    priv socket: str,
+    priv token: str,
+    /// Put the `claude` shim on `PATH`.
+    priv hooks: bool,
+}
+
+priv const BT_AGENT_ENV_NAMES: [str; 4] = ["VEIN_AGENT_SOCKET", "VEIN_PANE", "VEIN_BIN", "VEIN_SHIM_DIR"]
+
+priv fn bt_agent_token() -> str needs { std.sys.Random } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    try {
+        let raw: Vec<u8> = std.sys.Random.bytes(16u64)?
+        for b in raw {
+            let hex: str = "0123456789abcdef"
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    } catch {
+        // No randomness: no token, so no badge.
+        std.os.Errno { .. } => return "",
+    }
+    out.into_str_lossy()
+}
+
+priv const BT_AGENT_SHIM: str = r##"#!/bin/sh
+# Written by Vein. Adds its badge hooks to this launch only; no Claude settings file is changed.
+dir=${0%/*}
+real=
+rest=
+old_ifs=$IFS
+IFS=:
+set -f
+for d in $PATH; do
+    [ -n "$d" ] || d=.
+    case $d in */vein/agent) continue ;; esac
+    rest=${rest:+$rest:}$d
+    c=$d/claude
+    if [ -z "$real" ] && [ -f "$c" ] && [ -x "$c" ] && [ ! "$c" -ef "$0" ]; then real=$c; fi
+done
+set +f
+IFS=$old_ifs
+if [ -z "$real" ]; then echo "claude: not found" >&2; exit 127; fi
+# Without this directory on PATH nothing Claude starts can come back here.
+PATH=$rest
+export PATH
+add=1
+[ -n "${VEIN_AGENT_SOCKET:-}" ] && [ -n "${VEIN_PANE:-}" ] && [ -r "$dir/claude-hooks.json" ] || add=
+# One lower-case word first is a subcommand.
+case ${1:-} in
+    '' | [!a-z]* | *[!a-z-]*) ;;
+    *) add= ;;
+esac
+for a in "$@"; do
+    case $a in
+        --) break ;;
+        --settings | --settings=* | -p | --print) add= ;;
+    esac
+done
+[ -n "$add" ] && exec "$real" --settings "$dir/claude-hooks.json" "$@"
+exec "$real" "$@"
+"##
+
+/// The settings passed to `claude --settings`: one hook per event, each calling the running binary.
+/// Only while the socket exists: a shell can outlive Vein (tmux), and `/proc/PID/exe` then belongs
+/// to whatever process got the number.
+priv fn bt_agent_hooks_json() -> str {
+    let events: [(str, str); 14] = [
+        ("SessionStart", ""),
+        ("UserPromptSubmit", ""),
+        ("PreToolUse", "AskUserQuestion|ExitPlanMode"),
+        ("PermissionRequest", ""),
+        ("PermissionDenied", ""),
+        ("PostToolUse", ""),
+        ("PostToolUseFailure", ""),
+        ("Elicitation", ""),
+        ("ElicitationResult", ""),
+        ("Notification", "permission_prompt|elicitation_dialog|elicitation_url_dialog"),
+        ("Stop", ""),
+        ("StopFailure", ""),
+        ("Interrupt", ""),
+        ("SessionEnd", ""),
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\n  \"hooks\": {\n")
+    for i in 0u64..14u64 {
+        let (event, matcher) = events[i]
+        let comma: str = if i + 1u64 < 14u64 { "," } else { "" }
+        let filter: str = if matcher.is_empty() { "" } else { "\"matcher\": \"${matcher}\", " }
+        out.push_str("    \"${event}\": [{${filter}\"hooks\": [{\"type\": \"command\", \"timeout\": 5, \"command\": \"if [ -S \\\"$$VEIN_AGENT_SOCKET\\\" ]; then \\\"$$VEIN_BIN\\\" --agent-event claude ${event}; else cat; fi >/dev/null 2>&1 || true\"}]}]${comma}\n")
+    }
+    out.push_str("  }\n}\n")
+    out.into_str_lossy()
+}
+
+/// Writes the shim and its settings under Vein's cache and returns their directory.
+priv fn bt_agent_stage() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    let dir: str = std.text.concat(home, "/.cache/vein/agent")
+    let made: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let shim: str = std.text.concat(dir, "/claude")
+    if !made || !bt_write_str_file(std.text.concat(dir, "/claude-hooks.json"), bt_agent_hooks_json())
+        || !bt_write_str_file(shim, BT_AGENT_SHIM)
+    {
+        return .None
+    }
+    try {
+        let fd: std.os.Fd = std.os.open(shim, std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)?
+        let raw: i32 = std.os.into_raw(move fd)
+        defer vs_close_fd(raw)
+        std.os.fchmod(raw, 0o755u32)?
+        .Some(dir)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// Adds the agent variables to a shell's environment, or removes ones inherited from an outer
+/// Vein. A shell started by the integration puts the shim on `PATH` itself; a `--cmd` gets it here.
+priv fn bt_agent_shell_env(
+    move agent: Option<BtAgentEnv>,
+    is_command: bool,
+    mut env: Vec<(str, str)>,
+    mut unset: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(a) = move agent else {
+        for name in BT_AGENT_ENV_NAMES {
+            unset.push(name.clone())
+        }
+        return
+    }
+    let BtAgentEnv { socket, token, hooks } = move a
+    env.push(("VEIN_AGENT_SOCKET", socket))
+    env.push(("VEIN_PANE", token))
+    // This process's own image, even if the file it came from has been rebuilt or removed.
+    env.push(("VEIN_BIN", "/proc/${std.sys.Process.pid()}/exe"))
+    let shim: Option<str> = if hooks { bt_agent_stage() } else { .None }
+    match move shim {
+        .Some(dir) => {
+            if is_command {
+                let path: str = std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+                env.push(("PATH", "${dir}:${path}"))
+            }
+            env.push(("VEIN_SHIM_DIR", dir))
+        }
+        .None => unset.push("VEIN_SHIM_DIR"),
+    }
+}
+
+/// fish reads `vendor_conf.d` before `config.fish`, so this waits for the first prompt.
+priv const BT_AGENT_PATH_FISH: str = r##"
+if set -q VEIN_SHIM_DIR
+    function __vein_shim_path --on-event fish_prompt
+        set -gx PATH $VEIN_SHIM_DIR (string match -v -- $VEIN_SHIM_DIR $PATH)
+        functions -e __vein_shim_path
+    end
+end
+"##
+
+priv fn bt_new_pane_token(app: BtApp) -> str needs { std.sys.Random } {
+    if app.agent_socket.is_empty() { "" } else { bt_agent_token() }
+}
+
+priv fn bt_agent_env(app: BtApp, token: str) -> Option<BtAgentEnv> {
+    if app.agent_socket.is_empty() || token.is_empty() {
+        return .None
+    }
+    .Some(BtAgentEnv { socket: app.agent_socket.clone(), token: token.clone(), hooks: app.cfg.agent_hooks })
+}
+
+/// Applies one event to the pane that holds its token; an unknown token is ignored.
+priv fn bt_agent_event(mut app: BtApp, ev: VsAgentEvent) {
+    if ev.token.is_empty() {
+        return
+    }
+    for wi in 0u64..app.wins.len() {
+        for pi in 0u64..app.wins[wi].model.panes.len() {
+            if app.wins[wi].model.panes[pi].agent_token == ev.token {
+                if agent_apply(mut app.wins[wi].model.panes[pi].agent, ev.owner, ev.state, ev.end, ev.at_ns, ev.cue, ev.asker) {
+                    app.wins[wi].model.dirty = true
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn bt_agent_exit(mut app: BtApp, mux_id: u64, code: u8, now_ns: u64) {
+    for wi in 0u64..app.wins.len() {
+        for pi in 0u64..app.wins[wi].model.panes.len() {
+            if app.wins[wi].model.panes[pi].mux_id == mux_id
+                && agent_command_end(mut app.wins[wi].model.panes[pi].agent, code.to_u64().to_i64(), now_ns)
+            {
+                app.wins[wi].model.dirty = true
+            }
+        }
+    }
+}
+
+/// The focused pane of an active window has been seen.
+priv fn bt_agent_see_focused(mut app: BtApp) {
+    for wi in 0u64..app.wins.len() {
+        if !app.wins[wi].model.is_focused || !app.wins[wi].model.had_focus {
+            continue
+        }
+        let .Some(pane) = ly_active_pane(app.wins[wi].model.ws) else { continue }
+        let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { continue }
+        if agent_see(mut app.wins[wi].model.panes[pi].agent) {
+            app.wins[wi].model.dirty = true
+        }
+    }
+}
+
+priv fn bt_agent_state_of_report(state: vt.ProgramState) -> AgentState {
+    match state {
+        .Idle => AgentState.Idle,
+        .Working => AgentState.Working,
+        .Done => AgentState.Done,
+        .Waiting => AgentState.NeedsYou,
+        .Failed => AgentState.Failed,
+        .Clear => AgentState.Off,
+    }
+}
+
+/// A pane's identity across windows.
+priv fn bt_agent_key(win_id: u64, pane: PaneId) -> u64 {
+    (win_id << 32u64) | (ly_pane_raw(pane) & 0xFFFF_FFFFu64)
+}
+
+priv fn bt_agent_word(state: AgentState) -> str {
+    match state {
+        .Working => "working",
+        .NeedsYou => "needs you",
+        .Done => "done",
+        .Failed => "failed",
+        .Idle | .Off => "idle",
+    }
+}
+
+/// Untrusted text as it may be shown or sent to a notification: one line, no control or direction
+/// characters, and not long.
+priv fn bt_agent_clean(raw: str) -> str {
+    dm_sanitize_line_bounded(raw, 96u64, true)
+}
+
+/// The last component of a pane's directory, `~` for the home directory.
+priv fn bt_agent_dir(cwd: str, home: str) -> str {
+    if cwd.is_empty() {
+        return "?"
+    }
+    if cwd == home {
+        return "~"
+    }
+    let start: u64 = 0u64
+    for i in 0u64..cwd.len() {
+        if cwd.byte(i) == 47u8 && i + 1u64 < cwd.len() {
+            start = i + 1u64
+        }
+    }
+    bt_agent_clean(cwd[start..cwd.len()].clone())
+}
+
+/// A desktop notification's two lines: agent and state, then the directory name. The body is
+/// escaped, as notification servers read markup in it.
+priv fn bt_agent_note(name: str, state: AgentState, dir: str) -> (str, str) {
+    let agent: str = bt_agent_clean(name)
+    if agent.is_empty() {
+        agent = "agent"
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..dir.len() {
+        let b: u8 = dir.byte(i)
+        if b == '&' {
+            body.push_str("&amp;")
+        } else if b == '<' {
+            body.push_str("&lt;")
+        } else if b == '>' {
+            body.push_str("&gt;")
+        } else {
+            body.push_byte(b)
+        }
+    }
+    ("${agent}: ${bt_agent_word(state)}", body.into_str_lossy())
+}
+
+/// Turns what is new since the last call into notifications, except for the pane being looked at.
+priv fn bt_agent_collect(mut app: BtApp, now_ns: u64) {
+    for wi in 0u64..app.wins.len() {
+        let active: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
+        let looking: bool = app.wins[wi].model.is_focused && app.wins[wi].model.had_focus
+        for pi in 0u64..app.wins[wi].model.panes.len() {
+            let .Some(state) = agent_take_news(mut app.wins[wi].model.panes[pi].agent, now_ns) else { continue }
+            let seen: bool = looking && active == .Some(app.wins[wi].model.panes[pi].id)
+            if seen || !app.cfg.agent_notifications {
+                continue
+            }
+            let dir: str = bt_agent_dir(app.wins[wi].model.panes[pi].cwd, app.wins[wi].model.home)
+            app.agent_notes.push(bt_agent_note(app.wins[wi].model.panes[pi].agent.name, state, dir))
+        }
+    }
+}
+
+/// Every pane with an agent, for "next agent" and the palette.
+priv fn bt_agent_refs(app: BtApp) -> Vec<AgentRef> {
+    let out: Vec<AgentRef> = Vec.new<AgentRef>()
+    for wi in 0u64..app.wins.len() {
+        for pi in 0u64..app.wins[wi].model.panes.len() {
+            let agent: AgentState = app.wins[wi].model.panes[pi].agent.state
+            if agent == .Off {
+                continue
+            }
+            let badge: AgentState = agent_badge(app.wins[wi].model.panes[pi].agent)
+            out.push(AgentRef {
+                key: bt_agent_key(app.wins[wi].model.win_id, app.wins[wi].model.panes[pi].id),
+                badge,
+                since_ns: app.wins[wi].model.panes[pi].agent.since_ns,
+            })
+        }
+    }
+    out
+}
+
+/// Window and pane index of `key`.
+priv fn bt_agent_find(app: BtApp, key: u64) -> Option<(u64, u64)> {
+    for wi in 0u64..app.wins.len() {
+        for pi in 0u64..app.wins[wi].model.panes.len() {
+            if bt_agent_key(app.wins[wi].model.win_id, app.wins[wi].model.panes[pi].id) == key {
+                return .Some((wi, pi))
+            }
+        }
+    }
+    .None
+}
+
+/// Puts the agents, most urgent first, above the commands of window `win_id`'s palette.
+priv fn bt_agent_palette(mut app: BtApp, win_id: u64) {
+    let .Some(at) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let query: str = match app.wins[at].model.overlay {
+        .Palette { query: q, .. } => q.clone(),
+        _ => return,
+    }
+    let order: Vec<AgentRef> = agent_sorted(bt_agent_refs(app).view_of())
+    let entries: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
+    for r in order {
+        let .Some(found) = bt_agent_find(app, r.key) else { continue }
+        let (wi, pi) = found
+        let dir: str = bt_agent_dir(app.wins[wi].model.panes[pi].cwd, app.wins[wi].model.home)
+        let name: str = bt_agent_clean(app.wins[wi].model.panes[pi].agent.name)
+        let word: str = bt_agent_word(app.wins[wi].model.panes[pi].agent.state)
+        entries.push(BtPaletteEntry {
+            title: "${name} in ${dir}: ${word}",
+            category: "Agents",
+            shortcut: "",
+            action: .FocusAgent(r.key),
+            theme_idx: .None,
+        })
+    }
+    if entries.len() == 0u64 {
+        return
+    }
+    let rest: Vec<BtPaletteEntry> = std.mem.replace(mut app.wins[at].model.palette_entries, Vec.new<BtPaletteEntry>())
+    while rest.try_remove(0u64) is .Some(entry) {
+        entries.push(move entry)
+    }
+    app.wins[at].model.palette_filtered = km_filter_palette(entries.view_of(), query)
+    app.wins[at].model.palette_entries = move entries
+}
+
+/// Focuses the pane `key`, switching tab and, through the compositor, window. `from` is the window
+/// whose key press asked.
+priv fn bt_goto_agent(mut app: BtApp, from: u64, key: u64, mux: view BtMux, now_ns: u64)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log }
+{
+    let .Some(found) = bt_agent_find(app, key) else { return }
+    let (wi, pi) = found
+    let win_id: u64 = app.wins[wi].model.win_id
+    let pane: PaneId = app.wins[wi].model.panes[pi].id
+    if !ly_focus_pane(mut app.wins[wi].model.ws, pane) {
+        return
+    }
+    app.wins[wi].model.dirty = true
+    let hidden_quick: bool = app.wins[wi].model.is_quick && !app.wins[wi].visible
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    if hidden_quick {
+        bt_show_quick_terminal(mut app, win_id, mux, now_ns)
+    } else if win_id != from {
+        app.agent_activate = .Some((from, win_id))
+    }
+}
+
+/// The "next agent" key.
+priv fn bt_next_agent(mut app: BtApp, win_id: u64, mux: view BtMux, now_ns: u64)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log }
+{
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let current: u64 = match ly_active_pane(app.wins[wi].model.ws) {
+        .Some(pane) => bt_agent_key(win_id, pane),
+        .None => 0u64,
+    }
+    match agent_next(bt_agent_refs(app).view_of(), current) {
+        .Some(key) => bt_goto_agent(mut app, win_id, key, mux, now_ns),
+        .None => bt_set_toast(mut app, win_id, "No other agent needs you", now_ns),
+    }
+}
+
+/// Ctrl (1), Alt (4) and Super (8) in a host event: a chord is not an answer.
+priv const BT_CHORD_MODS: u32 = 13u32
+
+/// A key press that answers a permission prompt: Enter or 1-9, unmodified and not auto-repeat.
+priv fn bt_is_approve_key(ev: ui.engine.HostEvent) -> bool {
+    if (ev.mods & ui.engine.MOD_REPEAT) != 0u32 {
+        return false
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        return ev.a == ui.engine.HOST_KEY_ENTER && ev.mods == 0u32
+    }
+    ev.kind == ui.engine.EV_TEXT && (ev.mods & BT_CHORD_MODS) == 0u32 && ev.b >= 49i32 && ev.b <= 57i32
+}
+
+/// Sends what the last events asked of the desktop.
+priv fn bt_agent_flush(mut app: BtApp) needs { BtLinuxSys, std.Log } {
+    let notes: Vec<(str, str)> = std.mem.replace(mut app.agent_notes, Vec.new<(str, str)>())
+    let activate: Option<(u64, u64)> = app.agent_activate
+    app.agent_activate = .None
+    if std.os.target_os() != 0u8 {
+        return
+    }
+    for (title, body) in notes {
+        let t: std.bytes.Bytes = std.bytes.Bytes.new()
+        t.push_str(title)
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str(body)
+        if BtLinuxSys.notify(t.view_of(), t.len(), b.view_of(), b.len()) == 0u64 {
+            std.Log.log(.Debug, "vein", "notify-send did not run", [])
+        }
+    }
+    if activate is .Some((from, to)) {
+        let .Some(a) = bt_find_win_idx(app.wins.view_of(), from) else { return }
+        let .Some(b) = bt_find_win_idx(app.wins.view_of(), to) else { return }
+        let ha: u64 = app.wins[a].sh.host_handle()
+        let hb: u64 = app.wins[b].sh.host_handle()
+        if BtLinuxSys.activate_window(ha, hb) == 0u64 {
+            std.Log.log(.Debug, "vein", "the compositor offers no window activation", [])
+        }
+    }
+}

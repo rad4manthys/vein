@@ -1,0 +1,320 @@
+/// Wire protocol of resident mode (`vein --server`), with no I/O so tests reach every rejection.
+///
+/// A frame is a u32 little-endian body length, then the body: u16 version, u8 kind, payload.
+/// Strings are a u32 length and that many bytes of UTF-8 with no NUL. A client sends one
+/// request; the server answers `Accepted` and, when the window closes, `Exit`.
+namespace vein
+
+priv const VS_VERSION: u16 = 1u16
+priv const VS_MAX_REQUEST: u64 = 1_048_576u64
+priv const VS_MAX_REPLY: u64 = 512u64
+priv const VS_MAX_CWD: u64 = 4_096u64
+priv const VS_MAX_CMD: u64 = 65_536u64
+priv const VS_MAX_ENV: u64 = 4_096u64
+/// Linux's `MAX_ARG_STRLEN`: no environment entry longer than this could be passed to a shell.
+priv const VS_MAX_ENTRY: u64 = 131_072u64
+priv const VS_MAX_REASON: u64 = 200u64
+
+priv const VS_OPEN: u8 = 1u8
+priv const VS_STOP: u8 = 2u8
+/// One agent event; only the agent socket takes it (`docs/AGENT-EVENTS.md`).
+priv const VS_AGENT: u8 = 3u8
+priv const VS_MAX_AGENT: u64 = 512u64
+priv const VS_MAX_TOKEN: u64 = 64u64
+priv const VS_MAX_OWNER: u64 = 200u64
+priv const VS_ACCEPTED: u8 = 10u8
+priv const VS_EXIT: u8 = 11u8
+priv const VS_REFUSED: u8 = 12u8
+priv const VS_STOPPING: u8 = 13u8
+
+priv struct VsOpen {
+    cols: u64,
+    rows: u64,
+    /// 0 keeps the server's theme, 1 is `--dark`, 2 is `--light`.
+    theme: u8,
+    cwd: str,
+    cmd: str,
+    env: Vec<(str, str)>,
+}
+
+priv struct VsAgentEvent {
+    /// The pane's `VEIN_PANE`.
+    token: str,
+    /// Monotonic time the sender started.
+    at_ns: u64,
+    state: AgentState,
+    /// The session is over and no longer owns the pane.
+    end: bool,
+    owner: str,
+    cue: AgentCue = AgentCue.Plain,
+    /// Hash of who asked or finished; the names themselves are not sent.
+    asker: u64 = 0u64,
+}
+
+priv fn vs_encode_agent(ev: VsAgentEvent) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    vs_put_str(mut body, ev.token)
+    body.push_u32_le((ev.at_ns & 0xFFFF_FFFFu64).to_u32())
+    body.push_u32_le((ev.at_ns >> 32u64).to_u32())
+    body.push_byte(match ev.state {
+        .Off => 0u8,
+        .Idle => 1u8,
+        .Working => 2u8,
+        .NeedsYou => 3u8,
+        .Done => 4u8,
+        .Failed => 5u8,
+    })
+    body.push_byte(if ev.end { 1u8 } else { 0u8 })
+    body.push_byte(match ev.cue {
+        .Plain => 0u8,
+        .AskPermission => 1u8,
+        .AskQuestion => 2u8,
+        .AskElicitation => 3u8,
+        .NotePermission => 4u8,
+        .NoteElicitation => 5u8,
+        .Completion => 6u8,
+        .ElicitationAnswer => 7u8,
+    })
+    body.push_u32_le((ev.asker & 0xFFFF_FFFFu64).to_u32())
+    body.push_u32_le((ev.asker >> 32u64).to_u32())
+    vs_put_str(mut body, ev.owner)
+    vs_frame(VS_AGENT, body)
+}
+
+priv fn vs_decode_agent(body: [u8]) -> VsAgentEvent fails { VsBad } {
+    if body.len > VS_MAX_AGENT {
+        fail VsBad { why: "frame too large" }
+    }
+    let r: VsReader = VsReader { at: 0u64 }
+    if vs_take_head(body, mut r)? != VS_AGENT {
+        fail VsBad { why: "unknown request" }
+    }
+    let token: str = vs_take_str(body, mut r, VS_MAX_TOKEN)?
+    let at_ns: u64 = vs_take_uint(body, mut r, 8u64)?
+    let state: u64 = vs_take_uint(body, mut r, 1u64)?
+    let states: [AgentState; 6] = [.Off, .Idle, .Working, .NeedsYou, .Done, .Failed]
+    if state >= 6u64 {
+        fail VsBad { why: "unknown state" }
+    }
+    let end: u64 = vs_take_uint(body, mut r, 1u64)?
+    if end > 1u64 {
+        fail VsBad { why: "unknown flag" }
+    }
+    let cue: u64 = vs_take_uint(body, mut r, 1u64)?
+    let cues: [AgentCue; 8] = [
+        .Plain, .AskPermission, .AskQuestion, .AskElicitation, .NotePermission, .NoteElicitation,
+        .Completion, .ElicitationAnswer,
+    ]
+    if cue >= 8u64 {
+        fail VsBad { why: "unknown cue" }
+    }
+    let asker: u64 = vs_take_uint(body, mut r, 8u64)?
+    let owner: str = vs_take_str(body, mut r, VS_MAX_OWNER)?
+    if r.at != body.len {
+        fail VsBad { why: "trailing bytes" }
+    }
+    VsAgentEvent { token, at_ns, state: states[state], end: end == 1u64, owner, cue: cues[cue], asker }
+}
+
+priv enum VsRequest {
+    Open(VsOpen),
+    Stop,
+}
+
+priv enum VsReply {
+    Accepted,
+    Exit(u8),
+    Refused(str),
+    Stopping,
+}
+
+/// Why bytes were refused. The text never holds anything the peer sent.
+priv struct VsBad {
+    why: str,
+}
+
+@derive(Copy)
+priv struct VsReader {
+    at: u64,
+}
+
+priv fn vs_put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le((s.len() & 0xFFFF_FFFFu64).to_u32())
+    out.push_str(s)
+}
+
+priv fn vs_frame(kind: u8, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 7u64)
+    out.push_u32_le(((body.len() + 3u64) & 0xFFFF_FFFFu64).to_u32())
+    out.push_u16_le(VS_VERSION)
+    out.push_byte(kind)
+    out.push_bytes(body.view_of())
+    out
+}
+
+priv fn vs_encode_request(req: VsRequest) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    match req {
+        .Open(open) => {
+            body.push_u16_le((open.cols & 0xFFFFu64).to_u16())
+            body.push_u16_le((open.rows & 0xFFFFu64).to_u16())
+            body.push_byte(open.theme)
+            vs_put_str(mut body, open.cwd)
+            vs_put_str(mut body, open.cmd)
+            body.push_u32_le((open.env.len() & 0xFFFF_FFFFu64).to_u32())
+            for pair in open.env {
+                body.push_u32_le(((pair.0.len() + pair.1.len() + 1u64) & 0xFFFF_FFFFu64).to_u32())
+                body.push_str(pair.0)
+                body.push_byte('=')
+                body.push_str(pair.1)
+            }
+            vs_frame(VS_OPEN, body)
+        }
+        .Stop => vs_frame(VS_STOP, body),
+    }
+}
+
+priv fn vs_encode_reply(reply: VsReply) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    match reply {
+        .Accepted => vs_frame(VS_ACCEPTED, body),
+        .Exit(code) => {
+            body.push_byte(code)
+            vs_frame(VS_EXIT, body)
+        }
+        .Refused(why) => {
+            let short: str = if why.len() > VS_MAX_REASON { "refused" } else { why.clone() }
+            vs_put_str(mut body, short)
+            vs_frame(VS_REFUSED, body)
+        }
+        .Stopping => vs_frame(VS_STOPPING, body),
+    }
+}
+
+/// The body length announced by the first bytes of `buf`: `.None` until four have arrived.
+priv fn vs_body_len(buf: [u8], max: u64) -> Option<u64> fails { VsBad } {
+    if buf.len < 4u64 {
+        return .None
+    }
+    let len: u64 = buf[0u64].to_u64() | (buf[1u64].to_u64() << 8u64)
+        | (buf[2u64].to_u64() << 16u64) | (buf[3u64].to_u64() << 24u64)
+    if len < 3u64 {
+        fail VsBad { why: "frame too short" }
+    }
+    if len > max {
+        fail VsBad { why: "frame too large" }
+    }
+    .Some(len)
+}
+
+priv fn vs_take_uint(body: [u8], mut r: VsReader, width: u64) -> u64 fails { VsBad } {
+    if body.len - r.at < width {
+        fail VsBad { why: "truncated" }
+    }
+    let v: u64 = 0u64
+    for i in 0u64..width {
+        v = v | (body[r.at + i].to_u64() << (8u64 * i))
+    }
+    r.at += width
+    v
+}
+
+priv fn vs_take_str(body: [u8], mut r: VsReader, max: u64) -> str fails { VsBad } {
+    let len: u64 = vs_take_uint(body, mut r, 4u64)?
+    if len > max {
+        fail VsBad { why: "string too long" }
+    }
+    if body.len - r.at < len {
+        fail VsBad { why: "truncated" }
+    }
+    let bytes: [u8] = body[r.at..(r.at + len)]
+    for b in bytes {
+        if b == 0u8 {
+            fail VsBad { why: "NUL byte" }
+        }
+    }
+    r.at += len
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail VsBad { why: "not UTF-8" },
+    }
+}
+
+/// Reads the version and kind that open a body.
+priv fn vs_take_head(body: [u8], mut r: VsReader) -> u8 fails { VsBad } {
+    let version: u64 = vs_take_uint(body, mut r, 2u64)?
+    if version != VS_VERSION.to_u64() {
+        fail VsBad { why: "version mismatch" }
+    }
+    (vs_take_uint(body, mut r, 1u64)? & 0xFFu64).to_u8()
+}
+
+priv fn vs_decode_request(body: [u8]) -> VsRequest fails { VsBad } {
+    if body.len > VS_MAX_REQUEST {
+        fail VsBad { why: "frame too large" }
+    }
+    let r: VsReader = VsReader { at: 0u64 }
+    let kind: u8 = vs_take_head(body, mut r)?
+    let req: VsRequest = if kind == VS_STOP {
+        VsRequest.Stop
+    } else if kind == VS_OPEN {
+        let cols: u64 = vs_take_uint(body, mut r, 2u64)?
+        let rows: u64 = vs_take_uint(body, mut r, 2u64)?
+        if cols < 1u64 || cols > 1000u64 || rows < 1u64 || rows > 500u64 {
+            fail VsBad { why: "grid out of range" }
+        }
+        let theme: u64 = vs_take_uint(body, mut r, 1u64)?
+        if theme > 2u64 {
+            fail VsBad { why: "unknown theme" }
+        }
+        let cwd: str = vs_take_str(body, mut r, VS_MAX_CWD)?
+        if !cwd.starts_with("/") {
+            fail VsBad { why: "cwd is not absolute" }
+        }
+        let cmd: str = vs_take_str(body, mut r, VS_MAX_CMD)?
+        let count: u64 = vs_take_uint(body, mut r, 4u64)?
+        if count > VS_MAX_ENV {
+            fail VsBad { why: "too many environment entries" }
+        }
+        let env: Vec<(str, str)> = Vec.new<(str, str)>()
+        for _ in 0u64..count {
+            let entry: str = vs_take_str(body, mut r, VS_MAX_ENTRY)?
+            let eq: u64 = std.text.find_byte_in(entry, 0u64, entry.len(), '=')
+            if eq == 0u64 || eq >= entry.len() {
+                fail VsBad { why: "environment entry without a name" }
+            }
+            env.push((entry[0u64..eq].clone(), entry[(eq + 1u64)..entry.len()].clone()))
+        }
+        VsRequest.Open(VsOpen { cols, rows, theme: (theme & 0xFFu64).to_u8(), cwd, cmd, env: move env })
+    } else {
+        fail VsBad { why: "unknown request" }
+    }
+    if r.at != body.len {
+        fail VsBad { why: "trailing bytes" }
+    }
+    req
+}
+
+priv fn vs_decode_reply(body: [u8]) -> VsReply fails { VsBad } {
+    if body.len > VS_MAX_REPLY {
+        fail VsBad { why: "frame too large" }
+    }
+    let r: VsReader = VsReader { at: 0u64 }
+    let kind: u8 = vs_take_head(body, mut r)?
+    let reply: VsReply = if kind == VS_ACCEPTED {
+        VsReply.Accepted
+    } else if kind == VS_EXIT {
+        VsReply.Exit((vs_take_uint(body, mut r, 1u64)? & 0xFFu64).to_u8())
+    } else if kind == VS_REFUSED {
+        VsReply.Refused(vs_take_str(body, mut r, VS_MAX_REASON)?)
+    } else if kind == VS_STOPPING {
+        VsReply.Stopping
+    } else {
+        fail VsBad { why: "unknown reply" }
+    }
+    if r.at != body.len {
+        fail VsBad { why: "trailing bytes" }
+    }
+    reply
+}

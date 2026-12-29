@@ -1,0 +1,380 @@
+/// What each pane's coding agent is doing, from explicit events only. Pure: no I/O, no drawing.
+namespace vein
+
+@derive(Copy, Eq, Show)
+priv enum AgentState { Off, Idle, Working, NeedsYou, Done, Failed }
+
+/// What an event says beyond its state: whether it asks something, and whether it may answer a
+/// question that is open. A `Plain` event always applies and ends any ask.
+@derive(Copy, Eq, Show)
+priv enum AgentCue {
+    Plain,
+    /// `PermissionRequest`: a key press in the pane may answer it.
+    AskPermission,
+    /// `AskUserQuestion` or `ExitPlanMode`: the tool reports its own answer.
+    AskQuestion,
+    AskElicitation,
+    /// The permission `Notification`: repeats a request already known, without naming the tool.
+    NotePermission,
+    NoteElicitation,
+    /// A tool finished or was denied: ends the ask only if it is the one that asked.
+    Completion,
+    ElicitationAnswer,
+}
+
+/// The question a pane is waiting on.
+@derive(Copy, Eq, Show)
+priv enum AgentAsk { Nothing, Permission, Question, Elicitation }
+
+/// One pane's agent. `owner` is the session that reported first; others are ignored until it ends.
+priv struct AgentPane {
+    priv state: AgentState = AgentState.Off,
+    priv owner: str = "",
+    /// Event time of the last change of state: M3b orders "next agent" by it.
+    priv since_ns: u64 = 0u64,
+    /// Start time of the newest event applied.
+    priv at_ns: u64 = 0u64,
+    /// A done or failed pane has been looked at.
+    priv seen: bool = false,
+    priv ask: AgentAsk = AgentAsk.Nothing,
+    /// Who asked: a hash of its `agent_id` and tool, 0 when unknown.
+    priv asker: u64 = 0u64,
+    /// Name of the agent that last reported.
+    priv name: str = "",
+    /// Something happened that is worth a notification; the app takes it.
+    priv news: bool = false,
+    /// That news came from the pane's own output, which anything printed there can produce.
+    priv news_printed: bool = false,
+    /// When printed output last raised a notification; 0 before the first. Nothing clears it.
+    priv printed_note_ns: u64 = 0u64,
+}
+
+/// Printed output raises at most one notification in this long, per pane.
+priv const AGENT_PRINTED_NOTE_NS: u64 = 5_000_000_000u64
+
+priv const AGENT_EV_WORKING: str = "working"
+
+/// The state a Claude Code hook asks for, and whether the session is over. `detail` is the tool of
+/// `PreToolUse` or the type of `Notification`; `busy` says background work will wake the turn.
+priv fn agent_claude_state(event: str, detail: str, busy: bool) -> Option<(AgentState, bool)> {
+    let state: AgentState = if event == "SessionStart" || event == "Interrupt" {
+        AgentState.Idle
+    } else if event == "UserPromptSubmit" || event == "PostToolUse" || event == "PostToolUseFailure"
+        || event == "PermissionDenied" || event == "ElicitationResult"
+    {
+        AgentState.Working
+    } else if event == "PermissionRequest" || event == "Elicitation"
+        || (event == "PreToolUse" && (detail == "AskUserQuestion" || detail == "ExitPlanMode"))
+        || (event == "Notification"
+            && (detail == "permission_prompt" || detail == "elicitation_dialog" || detail == "elicitation_url_dialog"))
+    {
+        AgentState.NeedsYou
+    } else if event == "Stop" {
+        if busy { AgentState.Working } else { AgentState.Done }
+    } else if event == "StopFailure" {
+        AgentState.Failed
+    } else if event == "SessionEnd" {
+        return .Some((AgentState.Off, true))
+    } else {
+        return .None
+    }
+    .Some((state, false))
+}
+
+/// What the hook `event` says besides its state. `detail` is as for [[agent_claude_state]].
+priv fn agent_claude_cue(event: str, detail: str) -> AgentCue {
+    let question: bool = detail == "AskUserQuestion" || detail == "ExitPlanMode"
+    if event == "PermissionRequest" || (event == "PreToolUse" && question) {
+        if question { AgentCue.AskQuestion } else { AgentCue.AskPermission }
+    } else if event == "Elicitation" {
+        AgentCue.AskElicitation
+    } else if event == "Notification" {
+        if detail == "permission_prompt" { AgentCue.NotePermission } else { AgentCue.NoteElicitation }
+    } else if event == "PostToolUse" || event == "PostToolUseFailure" || event == "PermissionDenied" {
+        AgentCue.Completion
+    } else if event == "ElicitationResult" {
+        AgentCue.ElicitationAnswer
+    } else {
+        AgentCue.Plain
+    }
+}
+
+/// Identifies who asked without keeping the names (FNV-1a); never 0.
+priv fn agent_asker(agent_id: str, tool: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..agent_id.len() {
+        h = (h ^ agent_id.byte(i).to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64)
+    }
+    h = h.wrapping_mul(0x0000_0100_0000_01b3u64)
+    for i in 0u64..tool.len() {
+        h = (h ^ tool.byte(i).to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64)
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// The names `--state` takes.
+priv fn agent_state_from_name(name: str) -> Option<AgentState> {
+    if name == "idle" {
+        .Some(AgentState.Idle)
+    } else if name == AGENT_EV_WORKING {
+        .Some(AgentState.Working)
+    } else if name == "needs-you" {
+        .Some(AgentState.NeedsYou)
+    } else if name == "done" {
+        .Some(AgentState.Done)
+    } else if name == "failed" {
+        .Some(AgentState.Failed)
+    } else if name == "none" {
+        .Some(AgentState.Off)
+    } else {
+        .None
+    }
+}
+
+priv fn agent_set(mut p: AgentPane, state: AgentState, at_ns: u64) -> bool {
+    // A repeated state keeps its age and stays seen: nothing new happened.
+    if p.state == state {
+        return false
+    }
+    p.state = state
+    p.since_ns = at_ns
+    p.seen = false
+    true
+}
+
+/// An ask opens. A request not already open is news.
+priv fn agent_open_ask(mut p: AgentPane, ask: AgentAsk, asker: u64, at_ns: u64) -> bool {
+    let fresh: bool = p.state != .NeedsYou || p.ask != ask || p.asker != asker
+    p.ask = ask
+    p.asker = asker
+    let changed: bool = agent_set(mut p, .NeedsYou, at_ns)
+    if fresh {
+        p.news = true
+    }
+    changed
+}
+
+/// A `Notification` of an open prompt. It only adds what was not already known: the request it
+/// repeats keeps its asker, and is not news a second time.
+priv fn agent_note_ask(mut p: AgentPane, ask: AgentAsk, at_ns: u64) -> bool {
+    if p.state == .NeedsYou {
+        return false
+    }
+    // The key that was taken as the answer did not answer it.
+    if p.ask == ask {
+        return agent_set(mut p, .NeedsYou, at_ns)
+    }
+    agent_open_ask(mut p, ask, 0u64, at_ns)
+}
+
+/// An event from a session. Returns whether the pane looks different.
+priv fn agent_apply(
+    mut p: AgentPane,
+    owner: str,
+    state: AgentState,
+    end: bool,
+    at_ns: u64,
+    cue: AgentCue = AgentCue.Plain,
+    asker: u64 = 0u64,
+) -> bool {
+    if (!p.owner.is_empty() && p.owner != owner) || at_ns < p.at_ns {
+        return false
+    }
+    p.at_ns = at_ns
+    p.news_printed = false
+    p.owner = if end { "" } else { owner.clone() }
+    let colon: u64 = owner.find(":") ?? owner.len()
+    p.name = owner[0u64..colon].clone()
+    match cue {
+        .AskPermission => agent_open_ask(mut p, .Permission, asker, at_ns),
+        .AskQuestion => agent_open_ask(mut p, .Question, asker, at_ns),
+        .AskElicitation => agent_open_ask(mut p, .Elicitation, 0u64, at_ns),
+        .NotePermission => agent_note_ask(mut p, .Permission, at_ns),
+        .NoteElicitation => agent_note_ask(mut p, .Elicitation, at_ns),
+        .Completion => {
+            // Another tool or subagent finishing leaves the prompt open.
+            if p.state == .NeedsYou && (p.ask == .Elicitation || (p.asker != 0u64 && p.asker != asker)) {
+                return false
+            }
+            if p.state == .NeedsYou || p.asker == asker {
+                p.ask = .Nothing
+                p.asker = 0u64
+            }
+            agent_set(mut p, state, at_ns)
+        }
+        .ElicitationAnswer => {
+            if p.state == .NeedsYou && p.ask != .Elicitation {
+                return false
+            }
+            p.ask = .Nothing
+            p.asker = 0u64
+            agent_set(mut p, state, at_ns)
+        }
+        .Plain => {
+            p.ask = .Nothing
+            p.asker = 0u64
+            let changed: bool = agent_set(mut p, state, at_ns)
+            // A second turn that also ends in done or failed is news again.
+            let again: bool = (state == .Done || state == .Failed) && p.seen
+            if again {
+                p.seen = false
+            }
+            if again || (changed && (state == .Done || state == .Failed || state == .NeedsYou)) {
+                p.news = true
+            }
+            changed || again
+        }
+    }
+}
+
+/// The user typed Enter or a digit into a pane that waits for a permission: Claude reports nothing
+/// until the approved tool ends, so this is taken as the approval. The request stays known.
+priv fn agent_approve(mut p: AgentPane, at_ns: u64) -> bool {
+    if p.state != .NeedsYou || p.ask != .Permission {
+        return false
+    }
+    p.at_ns = at_ns
+    agent_set(mut p, .Working, at_ns)
+}
+
+/// An `OSC 7501` report from the pane's own output. A session that reports through hooks wins.
+priv fn agent_report(mut p: AgentPane, state: AgentState, at_ns: u64) -> bool {
+    if !p.owner.is_empty() {
+        return false
+    }
+    p.at_ns = at_ns
+    p.name = "program"
+    p.ask = .Nothing
+    p.asker = 0u64
+    let changed: bool = agent_set(mut p, state, at_ns)
+    if changed && (state == .Done || state == .Failed || state == .NeedsYou) {
+        p.news = true
+        p.news_printed = true
+    }
+    changed
+}
+
+/// The shell's command, or the pane's process, ended with `code` and no `SessionEnd` came.
+priv fn agent_command_end(mut p: AgentPane, code: i64, at_ns: u64) -> bool {
+    // Stopped by job control (128 + SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU): it will be back.
+    if code >= 147i64 && code <= 150i64 {
+        return false
+    }
+    // Without a session, this is `OSC 133` from the pane's output ending a printed report.
+    p.news_printed = p.owner.is_empty()
+    p.owner = ""
+    p.at_ns = at_ns
+    p.ask = .Nothing
+    p.asker = 0u64
+    match p.state {
+        .Working => {
+            if code != 0i64 {
+                p.news = true
+            }
+            agent_set(mut p, if code != 0i64 { AgentState.Failed } else { AgentState.Off }, at_ns)
+        }
+        .Idle | .NeedsYou => agent_set(mut p, AgentState.Off, at_ns),
+        .Off | .Done | .Failed => false,
+    }
+}
+
+/// Takes what is new and worth a notification at `now_ns`. One dropped by the limit stays dropped.
+priv fn agent_take_news(mut p: AgentPane, now_ns: u64) -> Option<AgentState> {
+    if !p.news {
+        return .None
+    }
+    p.news = false
+    if !(p.state == .NeedsYou || p.state == .Done || p.state == .Failed) {
+        return .None
+    }
+    if p.news_printed {
+        if p.printed_note_ns != 0u64 && now_ns < p.printed_note_ns.saturating_add(AGENT_PRINTED_NOTE_NS) {
+            return .None
+        }
+        p.printed_note_ns = now_ns
+    }
+    .Some(p.state)
+}
+
+/// The pane is focused in the active window.
+priv fn agent_see(mut p: AgentPane) -> bool {
+    if p.seen || !(p.state == .Done || p.state == .Failed) {
+        return false
+    }
+    p.seen = true
+    true
+}
+
+/// What the pane shows: nothing when idle, and done or failed only until seen.
+priv fn agent_badge(p: AgentPane) -> AgentState {
+    match p.state {
+        .Off | .Idle => AgentState.Off,
+        .Done | .Failed => if p.seen { AgentState.Off } else { p.state },
+        .Working | .NeedsYou => p.state,
+    }
+}
+
+/// Order of a tab's badge among its panes.
+priv fn agent_urgency(badge: AgentState) -> u8 {
+    match badge {
+        .NeedsYou => 4u8,
+        .Failed => 3u8,
+        .Done => 2u8,
+        .Working => 1u8,
+        .Off | .Idle => 0u8,
+    }
+}
+
+priv fn agent_most_urgent(a: AgentState, b: AgentState) -> AgentState {
+    if agent_urgency(b) > agent_urgency(a) { b } else { a }
+}
+
+/// One pane that needs attention, as "next agent" and the palette order them.
+@derive(Copy, Eq, Show)
+priv struct AgentRef {
+    priv key: u64,
+    priv badge: AgentState,
+    priv since_ns: u64,
+}
+
+/// Most urgent first, then the one waiting longest.
+priv fn agent_before(a: AgentRef, b: AgentRef) -> bool {
+    let ua: u8 = agent_urgency(a.badge)
+    let ub: u8 = agent_urgency(b.badge)
+    ua > ub || (ua == ub && a.since_ns < b.since_ns)
+}
+
+priv fn agent_sorted(refs: [AgentRef]) -> Vec<AgentRef> {
+    let out: Vec<AgentRef> = Vec.new<AgentRef>()
+    for r in refs {
+        let at: u64 = 0u64
+        while at < out.len() && !agent_before(r, out[at]) {
+            at += 1u64
+        }
+        // `at` is within the list, so this cannot fail.
+        let _ = (try out.insert(at, r)).ok()
+    }
+    out
+}
+
+/// Where "next agent" goes from the pane `current`: through those that need you, failed or are done
+/// and unseen, in order, around the list. None when there is nowhere else to go.
+priv fn agent_next(refs: [AgentRef], current: u64) -> Option<u64> {
+    let waiting: Vec<AgentRef> = Vec.new<AgentRef>()
+    for r in refs {
+        if agent_urgency(r.badge) >= agent_urgency(.Done) {
+            waiting.push(r)
+        }
+    }
+    let order: Vec<AgentRef> = agent_sorted(waiting.view_of())
+    if order.len() == 0u64 {
+        return .None
+    }
+    let next: u64 = 0u64
+    for i in 0u64..order.len() {
+        if order[i].key == current {
+            next = (i + 1u64) % order.len()
+        }
+    }
+    if order[next].key == current { .None } else { .Some(order[next].key) }
+}

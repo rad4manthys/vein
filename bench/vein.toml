@@ -1,0 +1,9 @@
+font_family = "JetBrainsMono Nerd Font Mono"
+font_size = 14.67
+# The other three draw 9x20 px cells for this font. These give Vein the same, so all four fill
+# the same pixels (Vein's own defaults add 12% line spacing and padding).
+line_height = 0.892857
+padding_x = 0.0
+padding_y = 0.0
+scrollback_lines = 10000
+cursor_blink = false

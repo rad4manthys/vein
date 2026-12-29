@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Vein
+GenericName=Terminal
+Comment=GPU terminal for agents and code
+Exec=vein
+Icon=vein
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;console;claude;agent;
+StartupNotify=true
+StartupWMClass=vein

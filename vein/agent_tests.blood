@@ -1,0 +1,490 @@
+/// Agent badges: what a hook means, who owns a pane, the protocol's limits and the `claude` shim.
+namespace vein
+
+priv fn at_hook(event: str, detail: str, busy: bool) -> str {
+    match agent_claude_state(event, detail, busy) {
+        .Some((state, end)) => "${std.text.show(state)}${if end { " end" } else { "" }}",
+        .None => "",
+    }
+}
+
+test "vein agent: what each Claude hook means" {
+    let cases: Vec<(str, str, bool, str)> = [
+        ("SessionStart", "", false, "AgentState.Idle"),
+        ("UserPromptSubmit", "", false, "AgentState.Working"),
+        ("PermissionRequest", "Bash", false, "AgentState.NeedsYou"),
+        ("PreToolUse", "AskUserQuestion", false, "AgentState.NeedsYou"),
+        ("PreToolUse", "ExitPlanMode", false, "AgentState.NeedsYou"),
+        ("PreToolUse", "Bash", false, ""),
+        ("Elicitation", "", false, "AgentState.NeedsYou"),
+        ("Notification", "permission_prompt", false, "AgentState.NeedsYou"),
+        ("Notification", "elicitation_url_dialog", false, "AgentState.NeedsYou"),
+        ("Notification", "idle_prompt", false, ""),
+        ("PostToolUse", "", false, "AgentState.Working"),
+        ("PostToolUseFailure", "", false, "AgentState.Working"),
+        ("PermissionDenied", "", false, "AgentState.Working"),
+        ("ElicitationResult", "", false, "AgentState.Working"),
+        ("Stop", "", false, "AgentState.Done"),
+        ("Stop", "", true, "AgentState.Working"),
+        ("StopFailure", "", false, "AgentState.Failed"),
+        ("Interrupt", "", false, "AgentState.Idle"),
+        ("SessionEnd", "", false, "AgentState.Off end"),
+        ("SubagentStop", "", false, ""),
+    ]
+    for (event, detail, busy, want) in cases {
+        let got: str = at_hook(event, detail, busy)
+        std.test.assert_msg(got == want, "${event} ${detail}: got [${got}]")
+    }
+}
+
+/// One step in a pane's life.
+priv enum AtStep {
+    /// Session, state, hook start time.
+    Hook(str, AgentState, u64),
+    End(str, u64),
+    Report(AgentState),
+    Exit(i64),
+    See,
+}
+
+priv fn at_run(steps: [AtStep]) -> AgentState {
+    let p: AgentPane = AgentPane {}
+    let now: u64 = 1000u64
+    for step in steps {
+        now += 1u64
+        match step {
+            .Hook(owner, state, at) => { let _ = agent_apply(mut p, owner, state, false, at) }
+            .End(owner, at) => { let _ = agent_apply(mut p, owner, .Off, true, at) }
+            .Report(state) => { let _ = agent_report(mut p, state, now) }
+            .Exit(code) => { let _ = agent_command_end(mut p, code, now) }
+            .See => { let _ = agent_see(mut p) }
+        }
+    }
+    agent_badge(p)
+}
+
+test "vein agent: ownership, ordering, seen and command end" {
+    let cases: Vec<(str, Vec<AtStep>, AgentState)> = [
+        ("idle shows nothing", [.Hook("a", .Idle, 1u64)], .Off),
+        ("another session is ignored", [.Hook("a", .Working, 1u64), .Hook("b", .Done, 2u64)], .Working),
+        ("another session cannot end it", [.Hook("a", .Working, 1u64), .End("b", 2u64)], .Working),
+        ("the end frees the pane", [.Hook("a", .Working, 1u64), .End("a", 2u64), .Hook("b", .Done, 3u64)], .Done),
+        ("an older event loses", [.Hook("a", .Done, 5u64), .Hook("a", .Working, 4u64)], .Done),
+        ("needs you outlives being seen", [.Hook("a", .NeedsYou, 1u64), .See], .NeedsYou),
+        ("done is cleared by seeing it", [.Hook("a", .Done, 1u64), .See], .Off),
+        ("a second done shows again", [.Hook("a", .Done, 1u64), .See, .Hook("a", .Done, 2u64)], .Done),
+        ("killed while working", [.Hook("a", .Working, 1u64), .Exit(137i64)], .Failed),
+        ("clean exit while working", [.Hook("a", .Working, 1u64), .Exit(0i64)], .Off),
+        ("stopped by job control", [.Hook("a", .Working, 1u64), .Exit(148i64)], .Working),
+        ("command end frees the pane", [.Hook("a", .Idle, 9u64), .Exit(0i64), .Hook("b", .Working, 2000u64)], .Working),
+        ("a program reports", [.Report(.NeedsYou)], .NeedsYou),
+        ("a report yields to a session", [.Hook("a", .Working, 1u64), .Report(.Failed)], .Working),
+    ]
+    for (name, steps, want) in cases {
+        let got: AgentState = at_run(steps.view_of())
+        std.test.assert_msg(got == want, "${name}: got ${std.text.show(got)}")
+    }
+
+    // A tab shows its most urgent pane.
+    let order: [AgentState; 5] = [.NeedsYou, .Failed, .Done, .Working, .Off]
+    for i in 0u64..4u64 {
+        assert agent_most_urgent(order[i], order[i + 1u64]) == order[i]
+        assert agent_most_urgent(order[i + 1u64], order[i]) == order[i]
+    }
+}
+
+/// The four fields the scan keeps from `json`, fed in pieces of `step` bytes.
+priv fn at_scan(json: str, step: u64) -> str {
+    let s: AgentScan = agent_scan_new()
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(json))
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let end: u64 = std.num.min(at + step, bytes.len())
+        agent_scan(mut s, bytes.view_of()[at..end])
+        at = end
+    }
+    "${s.session}|${s.tool}|${s.notification}|${s.busy}"
+}
+
+test "vein agent: hook input is scanned for four fields and nothing else" {
+    let cases: Vec<(str, str, str)> = [
+        ("plain", r#"{"session_id":"s1","tool_name":"Bash","notification_type":"permission_prompt"}"#, "s1|Bash|permission_prompt|false"),
+        ("nested decoys", r#"{"tool_input":{"session_id":"no","x":["tool_name","no"]},"session_id":"s2"}"#, "s2|||false"),
+        ("quotes and braces in a string", r#"{"prompt":"} \" ,\"session_id\":\"no\" {","session_id":"s3"}"#, "s3|||false"),
+        ("a key is not a value", r#"{"x":"session_id","y":"no","session_id":"s4"}"#, "s4|||false"),
+        ("only shells and monitors", r#"{"background_tasks":[{"type":"shell"},{"type":"monitor"}]}"#, "|||false"),
+        ("an agent in the background", r#"{"background_tasks":[{"id":"a","type":"subagent"}],"session_id":"s5"}"#, "s5|||true"),
+        ("an oversized value", "{\"session_id\":\"${std.text.repeat("x", 4096u64)}\",\"tool_name\":\"Bash\"}", "|Bash||false"),
+        ("very deep", "{\"a\":${std.text.repeat("[", 500u64)}${std.text.repeat("]", 500u64)},\"session_id\":\"s6\"}", "s6|||false"),
+        ("cut off", r#"{"session_id":"s7","tool_name":"Ba"#, "s7|||false"),
+        ("not JSON", "]]]}}} :, \"", "|||false"),
+    ]
+    for (name, json, want) in cases {
+        for step in [1u64, 7u64, 65_536u64] {
+            let got: str = at_scan(json, step)
+            std.test.assert_msg(got == want, "${name} by ${step}: got [${got}]")
+        }
+    }
+}
+
+priv fn at_refusal(body: std.bytes.Bytes) -> str {
+    try {
+        let _ = vs_decode_agent(body.view_of())?
+        ""
+    } catch {
+        VsBad { why } => why,
+    }
+}
+
+priv fn at_event(owner: str, token: str) -> VsAgentEvent {
+    VsAgentEvent { token: token.clone(), at_ns: 0x1_0000_0002u64, state: .NeedsYou, end: false, owner: owner.clone() }
+}
+
+/// Body of an event's frame with `len` bytes, and the byte at `at` replaced.
+priv fn at_damaged(len: u64, at: u64, byte: u8) -> std.bytes.Bytes {
+    let frame: std.bytes.Bytes = vs_encode_agent(at_event("claude:s", "t"))
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..len {
+        out.push_byte(if i == at { byte } else if i + 4u64 < frame.len() { frame.view_of()[i + 4u64] } else { 0u8 })
+    }
+    out
+}
+
+test "vein agent: malformed and oversized events are refused, a good one crosses the socket" {
+    let whole: u64 = vs_encode_agent(at_event("claude:s", "t")).len() - 4u64
+    let cases: Vec<(str, std.bytes.Bytes, str)> = [
+        ("good", at_damaged(whole, whole, 0u8), ""),
+        ("version", at_damaged(whole, 0u64, 9u8), "version mismatch"),
+        ("kind", at_damaged(whole, 2u64, 1u8), "unknown request"),
+        ("truncated", at_damaged(whole - 1u64, whole, 0u8), "truncated"),
+        ("trailing", at_damaged(whole + 1u64, whole, 0u8), "trailing bytes"),
+        ("state", at_damaged(whole, 16u64, 6u8), "unknown state"),
+        ("long token", at_damaged(whole, 3u64, 65u8), "string too long"),
+    ]
+    for (name, body, want) in cases {
+        let got: str = at_refusal(body.clone())
+        std.test.assert_msg(got == want, "${name}: got [${got}]")
+    }
+
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        std.sys.SystemStdio,
+        std.Log.Null,
+    } {
+        try {
+            let dir: str = ciot_temp_dir("agent")?
+            defer { let _ = ciot_remove_tree(dir) }
+            // A dead process's socket is removed; ours is private.
+            std.sys.Fs.write("${dir}/agent-4294967295.sock", std.bytes.of_str(""))?
+            let server: VsServer = try {
+                vs_agent_open(dir, std.sys.Process.pid().to_u64())?
+            } catch {
+                VsBad { why } => { std.test.fail_msg("open: ${why}"); return },
+            }
+            assert !std.sys.Fs.exists("${dir}/agent-4294967295.sock")?
+            let poller: std.sys.Poller = std.sys.Poll.open()?
+            let chunk: buf<u8> = std.buf.filled<u8>(4096u64, 0u8)
+            let out: Vec<VsEvent> = Vec.new<VsEvent>()
+            let big: std.bytes.Bytes = std.bytes.Bytes.new()
+            big.push_u32_le(513u32)
+            assert VS_MAX_AGENT == 512u64
+            // The hook command sends and leaves before the server looks.
+            for frame in [big, vs_encode_agent(at_event("claude:s", "tok"))] {
+                let .Some(fd) = vs_connect_path(server.path) else { std.test.fail_msg("connect"); return }
+                assert vs_send(fd, frame.view_of()) is .Ok(_)
+                vs_close_fd(fd)
+                vs_server_step(mut server, mut poller, std.sys.Clock.now(), mut std.buf.slice_mut<u8>(mut chunk, 0u64, 4096u64), mut out)
+            }
+            assert out.len() == 1u64 && server.conns.len() == 0u64
+            match out[0u64] {
+                .Agent(ev) => assert ev.token == "tok" && ev.owner == "claude:s" && ev.state == .NeedsYou && ev.at_ns == 0x1_0000_0002u64,
+                _ => std.test.fail_msg("not an agent event"),
+            }
+            vs_server_close(move server, mut poller)
+            std.sys.Poll.close(mut poller)?
+        } catch {
+            err => fail err,
+        }
+    }
+}
+
+/// Runs the shim with a fake `claude` behind it and returns the arguments that one received.
+priv fn at_shim(dir: str, env: [str], args: [str]) -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
+    cmd.args.push("-i")
+    cmd.args.push("PATH=${dir}/vein/agent:${dir}/real:/usr/bin:/bin")
+    for e in env {
+        cmd.args.push(e.clone())
+    }
+    cmd.args.push("sh")
+    cmd.args.push("${dir}/vein/agent/claude")
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        "${out.stdout.trim()}${out.stderr.trim()}"
+    } catch {
+        std.sys.IoError { .. } => "did not run",
+    }
+}
+
+test "vein agent: the claude shim adds its hooks only to a plain session" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        try {
+            let dir: str = ciot_temp_dir("shim")?
+            defer { let _ = ciot_remove_tree(dir) }
+            std.sys.Fs.make_dir_all("${dir}/vein/agent")?
+            std.sys.Fs.make_dir_all("${dir}/real")?
+            std.sys.Fs.write("${dir}/vein/agent/claude", std.bytes.of_str(BT_AGENT_SHIM).view_of().to_vec())?
+            std.sys.Fs.write("${dir}/vein/agent/claude-hooks.json", std.bytes.of_str(bt_agent_hooks_json()).view_of().to_vec())?
+            let fake: str = "#!/bin/sh\nprintf '%s ' \"$$@\"\ncase \":$$PATH:\" in *vein/agent*) echo recursion ;; esac\n"
+            std.sys.Fs.write("${dir}/real/claude", std.bytes.of_str(fake).view_of().to_vec())?
+            let chmod: std.sys.Command = std.sys.command("/usr/bin/chmod")
+            chmod.args.push("755")
+            chmod.args.push("${dir}/real/claude")
+            let _ = std.sys.Process.run_status(chmod)?
+            let inside: Vec<str> = ["VEIN_AGENT_SOCKET=/s", "VEIN_PANE=p"]
+            let outside: Vec<str> = ["VEIN_AGENT_SOCKET=/s"]
+            let hooks: str = "--settings ${dir}/vein/agent/claude-hooks.json"
+            let cases: Vec<(str, bool, Vec<str>, bool)> = [
+                ("no arguments", true, Vec.new<str>(), true),
+                ("a prompt", true, ["fix the bug"], true),
+                ("flags", true, ["--model", "haiku"], true),
+                ("after --", true, ["--", "-p"], true),
+                ("subcommand", true, ["mcp", "list"], false),
+                ("print", true, ["--model", "haiku", "-p"], false),
+                ("print, long", true, ["--print", "hi"], false),
+                ("own settings", true, ["--settings", "x.json"], false),
+                ("own settings, joined", true, ["--settings=x.json"], false),
+                ("not in a pane", false, ["fix the bug"], false),
+            ]
+            for (name, pane, args, added) in cases {
+                let env: [str] = if pane { inside.view_of() } else { outside.view_of() }
+                let given: str = if args.len() == 0u64 { "" } else { args[0u64].clone() }
+                for i in 1u64..args.len() {
+                    given = "${given} ${args[i]}"
+                }
+                let want: str = if !added { given } else if given.is_empty() { "${hooks}" } else { "${hooks} ${given}" }
+                let got: str = at_shim(dir, env, args.view_of())
+                std.test.assert_msg(got == want, "${name}: got [${got}], want [${want}]")
+            }
+        } catch {
+            err => fail err,
+        }
+    }
+}
+
+/// A hook as `event[:tool[@agent]]` (the tool of a `Notification` is its type), or `key`.
+priv fn at_feed(mut p: AgentPane, hook: str, at_ns: u64) {
+    if hook == "key" {
+        let _ = agent_approve(mut p, at_ns)
+        return
+    }
+    let colon: u64 = hook.find(":") ?? hook.len()
+    let event: str = hook[0u64..colon].clone()
+    let rest: str = if colon < hook.len() { hook[colon + 1u64..hook.len()].clone() } else { "" }
+    let at: u64 = rest.find("@") ?? rest.len()
+    let tool: str = rest[0u64..at].clone()
+    let who: str = if at < rest.len() { rest[at + 1u64..rest.len()].clone() } else { "" }
+    let .Some(asked) = agent_claude_state(event, tool, false) else { return }
+    let cue: AgentCue = agent_claude_cue(event, tool)
+    let asker: u64 = if event == "Notification" { 0u64 } else { agent_asker(who, tool) }
+    let _ = agent_apply(mut p, "claude:s", asked.0, asked.1, at_ns, cue, asker)
+}
+
+test "vein agent: who may answer a prompt, approval by key, and one notification per request" {
+    // Name, hooks in order, state afterwards, notifications raised.
+    let cases: Vec<(str, str, AgentState, u64)> = [
+        ("recorded: approve", "UserPromptSubmit,PreToolUse:Bash,PermissionRequest:Bash,key", .Working, 1u64),
+        ("recorded: then the tool ends", "PermissionRequest:Bash,key,PostToolUse:Bash,Stop", .Done, 2u64),
+        ("recorded: unanswered", "PermissionRequest:Bash,Notification:permission_prompt", .NeedsYou, 1u64),
+        ("recorded: deny", "PermissionRequest:Bash,Notification:permission_prompt,Interrupt", .Idle, 1u64),
+        ("key that did not answer", "PermissionRequest:Bash,key,Notification:permission_prompt", .NeedsYou, 1u64),
+        ("asker survives that", "PermissionRequest:Bash,key,Notification:permission_prompt,PostToolUse:Read", .NeedsYou, 1u64),
+        ("another tool", "PermissionRequest:Bash,PostToolUse:Read", .NeedsYou, 1u64),
+        ("a subagent's same tool", "PermissionRequest:Bash,PostToolUse:Bash@a1", .NeedsYou, 1u64),
+        ("another failure and denial", "PermissionRequest:Bash,PostToolUseFailure:Edit,PermissionDenied:Write", .NeedsYou, 1u64),
+        ("the asker", "PermissionRequest:Bash@a1,PostToolUse:Bash@a1", .Working, 1u64),
+        ("the asker, failing", "PermissionRequest:Bash,PostToolUseFailure:Bash", .Working, 1u64),
+        ("a second request", "PermissionRequest:Bash,PermissionRequest:Edit", .NeedsYou, 2u64),
+        ("only a notification", "Notification:permission_prompt,PostToolUse:Bash", .Working, 1u64),
+        ("a question ignores keys", "PreToolUse:AskUserQuestion,PermissionRequest:AskUserQuestion,key", .NeedsYou, 1u64),
+        ("its own answer", "PreToolUse:ExitPlanMode,PostToolUse:ExitPlanMode", .Working, 1u64),
+        ("elicitation", "Elicitation,key,PostToolUse:Bash", .NeedsYou, 1u64),
+        ("elicitation answered", "Elicitation,ElicitationResult", .Working, 1u64),
+        ("an answer to something else", "PermissionRequest:Bash,ElicitationResult", .NeedsYou, 1u64),
+        ("stop always applies", "PermissionRequest:Bash,Stop", .Done, 2u64),
+        ("a new prompt too", "PermissionRequest:Bash,UserPromptSubmit,key", .Working, 1u64),
+        ("no key without a prompt", "Stop,key", .Done, 1u64),
+    ]
+    for (name, hooks, want, notes) in cases {
+        let p: AgentPane = AgentPane {}
+        let raised: u64 = 0u64
+        let at: u64 = 0u64
+        for hook in std.text.split(hooks, ",") {
+            at += 1u64
+            at_feed(mut p, hook, at)
+            if agent_take_news(mut p, at) is .Some(_) {
+                raised += 1u64
+            }
+        }
+        std.test.assert_msg(p.state == want && raised == notes, "${name}: ${std.text.show(p.state)}, ${raised} notes")
+    }
+}
+
+priv fn at_ref(key: u64, badge: AgentState, since_ns: u64) -> AgentRef {
+    AgentRef { key, badge, since_ns }
+}
+
+test "vein agent: next agent order" {
+    let refs: Vec<AgentRef> = [
+        at_ref(1u64, .Working, 1u64), at_ref(2u64, .Done, 2u64), at_ref(3u64, .NeedsYou, 9u64),
+        at_ref(4u64, .Failed, 3u64), at_ref(5u64, .NeedsYou, 4u64), at_ref(6u64, .Off, 1u64),
+    ]
+    // Needs you (oldest first), failed, done; then around.
+    let walk: Vec<(u64, u64)> = [(0u64, 5u64), (1u64, 5u64), (5u64, 3u64), (3u64, 4u64), (4u64, 2u64), (2u64, 5u64)]
+    for (from, to) in walk {
+        std.test.assert_msg(agent_next(refs.view_of(), from) == .Some(to), "from ${from}")
+    }
+    let alone: Vec<AgentRef> = [at_ref(1u64, .Working, 1u64)]
+    assert agent_next(alone.view_of(), 0u64) is .None
+    let only: Vec<AgentRef> = [at_ref(5u64, .NeedsYou, 1u64)]
+    assert agent_next(only.view_of(), 5u64) is .None
+}
+
+/// Applies an event to the pane holding `token`.
+priv fn at_send(mut app: BtApp, token: str, state: AgentState, at_ns: u64, cue: AgentCue = AgentCue.Plain) {
+    bt_agent_event(mut app, VsAgentEvent {
+        token: token.clone(), at_ns, state, end: false, owner: "claude:${token}", cue,
+    })
+}
+
+test "vein agent: keys, notifications, next agent and the palette in two windows" {
+    provide {
+        ui.WindowHost,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.Fs.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ui.desktop.Host.Memory,
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let .Some(other) = dmtm_bt_multi_win() else { assert false; return }
+        other.model.win_id = 2u64
+        app.wins.push(move other)
+        app.platform = .Other
+        app.keymap = km_build(.Other, Vec.new<BtKeybind>().view_of())
+        app.wins[0u64].model.is_focused = true
+        app.wins[0u64].model.had_focus = true
+        app.wins[1u64].model.is_focused = false
+        app.wins[0u64].model.panes[0u64].agent_token = "a"
+        app.wins[1u64].model.panes[0u64].agent_token = "b"
+        app.wins[1u64].model.panes[0u64].cwd = "/srv/<b>x\u{202e}"
+        let here: PaneId = app.wins[0u64].model.panes[0u64].id
+        assert ly_focus_pane(mut app.wins[0u64].model.ws, here)
+
+        at_send(mut app, "a", .NeedsYou, 10u64, .AskPermission)
+        at_send(mut app, "b", .NeedsYou, 20u64, .AskPermission)
+        bt_agent_collect(mut app, 1u64)
+        // The pane being looked at raises none; the other names agent, state and directory only.
+        assert app.agent_notes.len() == 1u64
+        assert app.agent_notes[0u64].0 == "claude: needs you" && app.agent_notes[0u64].1 == "&lt;b&gt;x"
+
+        // A repeated key, Shift+Enter, a letter and a paste chord are not an answer.
+        let not_answers: Vec<(u32, u32, i32, i32)> = [
+            (ui.engine.EV_KEY, ui.engine.MOD_REPEAT, ui.engine.HOST_KEY_ENTER, 0i32),
+            (ui.engine.EV_KEY, KMT_MOD_SHIFT, ui.engine.HOST_KEY_ENTER, 0i32),
+            (ui.engine.EV_TEXT, 0u32, 0i32, 121i32),
+            (ui.engine.EV_TEXT, 4u32, 0i32, 49i32),
+            (ui.engine.EV_KEY, KMT_MOD_PRIMARY | KMT_MOD_SHIFT, 118i32, 0i32),
+        ]
+        for (kind, mods, a, b) in not_answers {
+            let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(kind, mods, a, b), "", mux, 30u64)
+            std.test.assert_msg(app.wins[0u64].model.panes[0u64].agent.state == .NeedsYou, "kind ${kind} mods ${mods}")
+        }
+        let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_TEXT, 0u32, 0i32, 49i32), "", mux, 40u64)
+        assert app.wins[0u64].model.panes[0u64].agent.state == .Working
+        // Only in the pane it was typed into.
+        assert app.wins[1u64].model.panes[0u64].agent.state == .NeedsYou
+
+        bt_agent_palette(mut app, 1u64)
+        assert app.wins[0u64].model.palette_entries.len() == 0u64
+        app.wins[0u64].model.overlay = .Palette { query: "", selected: 0u64 }
+        bt_agent_palette(mut app, 1u64)
+        assert app.wins[0u64].model.palette_entries.len() == 2u64
+        assert app.wins[0u64].model.palette_entries[0u64].title == "claude in <b>x: needs you"
+        app.wins[0u64].model.overlay = .None
+
+        // Ctrl+Shift+A goes to the other window's pane and asks the compositor for it.
+        let chord: u32 = KMT_MOD_PRIMARY | KMT_MOD_SHIFT
+        let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_KEY, chord, 97i32, 0i32), "", mux, 50u64)
+        assert app.agent_activate == .Some((1u64, 2u64))
+        // Nothing else waits: a toast, and nothing moves.
+        app.agent_activate = .None
+        let _ = bt_handle_host_event(mut app, 2u64, dmtm_host_event(ui.engine.EV_KEY, chord, 97i32, 0i32), "", mux, 60u64)
+        assert app.agent_activate is .None && app.wins[1u64].model.toast == "No other agent needs you"
+
+        app.cfg.agent_notifications = false
+        app.agent_notes.clear()
+        at_send(mut app, "b", .Done, 70u64)
+        bt_agent_collect(mut app, 1u64)
+        assert app.agent_notes.len() == 0u64
+    }
+}
+
+test "vein agent: printed reports notify at most once in 5 s, hooks always" {
+    // Seconds, then what happens: `print:STATE` (OSC 7501), `hook:STATE` or `end:CODE` (OSC 133 D).
+    // Name, steps, notifications raised.
+    let cases: Vec<(str, str, u64)> = [
+        ("a flood", "1 print:working,1 print:done,2 print:working,2 print:done,4 print:failed,5 print:needs-you", 1u64),
+        ("after 5 s", "1 print:done,3 print:working,6 print:done", 2u64),
+        ("a dropped one stays dropped", "1 print:done,2 print:needs-you,9 print:needs-you", 1u64),
+        ("clear does not reset", "1 print:done,2 print:none,2 print:done", 1u64),
+        ("nor does a command ending", "1 print:done,2 end:0,2 print:failed,3 print:working,3 end:1", 1u64),
+        ("a command end is printed too", "1 print:working,1 end:1,2 print:working,2 end:1", 1u64),
+        ("hooks are not limited", "1 hook:done,3 hook:needs-you", 2u64),
+        ("nor held back by print", "1 print:done,2 hook:needs-you", 2u64),
+    ]
+    for (name, steps, want) in cases {
+        let p: AgentPane = AgentPane {}
+        let raised: u64 = 0u64
+        for step in std.text.split(steps, ",") {
+            let at: u64 = (step.byte(0u64) - '0').to_u64() * 1_000_000_000u64
+            let what: str = step[2u64..step.len()].clone()
+            let colon: u64 = what.find(":") ?? what.len()
+            let arg: str = what[colon + 1u64..what.len()].clone()
+            if what.starts_with("end:") {
+                let _ = agent_command_end(mut p, if arg == "0" { 0i64 } else { 1i64 }, at)
+            } else {
+                let .Some(state) = agent_state_from_name(arg) else { std.test.fail_msg("state ${arg}"); return }
+                if what.starts_with("print:") {
+                    let _ = agent_report(mut p, state, at)
+                } else {
+                    let _ = agent_apply(mut p, "claude:s", state, false, at)
+                }
+            }
+            if agent_take_news(mut p, at) is .Some(_) {
+                raised += 1u64
+            }
+        }
+        std.test.assert_msg(raised == want, "${name}: ${raised} notes")
+    }
+}

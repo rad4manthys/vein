@@ -1,0 +1,346 @@
+/// Resident mode and the event-driven idle: protocol limits, the private directory, one server
+/// round trip, the config watch and the line-mode schedule.
+namespace vein
+
+priv fn rt_open() -> VsOpen {
+    VsOpen {
+        cols: 120u64,
+        rows: 40u64,
+        theme: 1u8,
+        cwd: "/srv",
+        cmd: "exit 3",
+        env: [("HOME", "/h"), ("EMPTY", ""), ("EQ", "a=b")],
+    }
+}
+
+/// Body of an encoded request: the frame without its length.
+priv fn rt_body(move open: VsOpen) -> std.bytes.Bytes {
+    let frame: std.bytes.Bytes = vs_encode_request(VsRequest.Open(move open))
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_bytes(frame.view_of()[4u64..frame.len()])
+    body
+}
+
+priv fn rt_refusal(body: std.bytes.Bytes) -> str {
+    try {
+        let _ = vs_decode_request(body.view_of())?
+        ""
+    } catch {
+        VsBad { why } => why,
+    }
+}
+
+priv fn rt_length_refusal(b: [u8; 4], max: u64) -> str {
+    try {
+        let _ = vs_body_len(b, max)?
+        ""
+    } catch {
+        VsBad { why } => why,
+    }
+}
+
+test "vein protocol accepts its limits and refuses anything past them" {
+    let good: VsOpen = rt_open()
+    let decoded: str = try {
+        match vs_decode_request(rt_body(rt_open()).view_of())? {
+            .Open(o) => "${o.cols} ${o.rows} ${o.theme} ${o.cwd} ${o.cmd} ${o.env.len()} ${o.env[2u64].1}",
+            .Stop => "stop",
+        }
+    } catch {
+        VsBad { why } => why,
+    }
+    assert decoded == "120 40 1 /srv exit 3 3 a=b"
+
+    let many: Vec<(str, str)> = Vec.new<(str, str)>()
+    for _ in 0u64..(VS_MAX_ENV + 1u64) {
+        many.push(("A", "b"))
+    }
+    let huge: Vec<(str, str)> = Vec.new<(str, str)>()
+    for _ in 0u64..9u64 {
+        huge.push(("A", std.text.repeat("v", VS_MAX_ENTRY - 2u64)))
+    }
+    let cases: Vec<(str, VsOpen, str)> = [
+        ("largest grid", VsOpen { cols: 1000u64, rows: 500u64, ..rt_open() }, ""),
+        ("no columns", VsOpen { cols: 0u64, ..rt_open() }, "grid out of range"),
+        ("too many rows", VsOpen { rows: 501u64, ..rt_open() }, "grid out of range"),
+        ("theme", VsOpen { theme: 3u8, ..rt_open() }, "unknown theme"),
+        ("relative cwd", VsOpen { cwd: "srv", ..rt_open() }, "cwd is not absolute"),
+        ("long cwd", VsOpen { cwd: std.text.repeat("/", VS_MAX_CWD + 1u64), ..rt_open() }, "string too long"),
+        ("long cmd", VsOpen { cmd: std.text.repeat("x", VS_MAX_CMD + 1u64), ..rt_open() }, "string too long"),
+        ("NUL", VsOpen { cmd: "a\x00b", ..rt_open() }, "NUL byte"),
+        ("env count", VsOpen { env: move many, ..rt_open() }, "too many environment entries"),
+        ("env entry", VsOpen { env: [("A", std.text.repeat("v", VS_MAX_ENTRY))], ..rt_open() }, "string too long"),
+        ("env name", VsOpen { env: [("", "v")], ..rt_open() }, "environment entry without a name"),
+        ("whole request", VsOpen { env: move huge, ..rt_open() }, "frame too large"),
+    ]
+    for (name, open, want) in move cases {
+        let got: str = rt_refusal(rt_body(move open))
+        std.test.assert_msg(got == want, "${name}: got [${got}], want [${want}]")
+    }
+
+    // Damage done to the bytes of a good request: version, kind, truncation, trailing bytes, UTF-8.
+    let whole: std.bytes.Bytes = rt_body(good)
+    let damaged: Vec<(str, u64, u8, u64, str)> = [
+        ("version", 0u64, 2u8, whole.len(), "version mismatch"),
+        ("kind", 2u64, 9u8, whole.len(), "unknown request"),
+        ("truncated", 0u64, 1u8, whole.len() - 1u64, "truncated"),
+        ("trailing", 0u64, 1u8, whole.len() + 1u64, "trailing bytes"),
+        ("not UTF-8", 12u64, 0xFFu8, whole.len(), "not UTF-8"),
+    ]
+    for (name, at, byte, len, want) in damaged {
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0u64..len {
+            bytes.push_byte(if i == at { byte } else if i < whole.len() { whole.view_of()[i] } else { 0u8 })
+        }
+        let got: str = rt_refusal(bytes)
+        std.test.assert_msg(got == want, "${name}: got [${got}], want [${want}]")
+    }
+
+    assert rt_length_refusal([2u8, 0u8, 0u8, 0u8], VS_MAX_REQUEST) == "frame too short"
+    assert rt_length_refusal([0u8, 0u8, 0x10u8, 0u8], VS_MAX_REQUEST) == ""
+    assert rt_length_refusal([1u8, 0u8, 0x10u8, 0u8], VS_MAX_REQUEST) == "frame too large"
+    assert rt_length_refusal([1u8, 2u8, 0u8, 0u8], VS_MAX_REPLY) == "frame too large"
+}
+
+priv fn rt_chmod(path: str, mode: u32) needs { std.os.Libc, std.test.Asserts } {
+    try {
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.os.fchmod(std.os.DirFd.raw_fd(dir), mode)?
+    } catch {
+        std.os.Errno { code } => std.test.fail_msg("chmod ${path}: errno ${code}"),
+    }
+}
+
+priv fn rt_dir_refusal(base: str) -> str needs { std.os.Libc } {
+    try {
+        let _ = vs_private_subdir(base, false)?
+        ""
+    } catch {
+        VsBad { why } => why,
+    }
+}
+
+/// Sends `frame` as a client, lets the server step once, and returns what it delivered.
+priv fn rt_exchange(mut server: VsServer, mut poller: std.sys.Poller, fd: i32, frame: std.bytes.Bytes, now_ns: u64) -> Vec<VsEvent>
+    needs { std.sys.Poll, std.sys.Clock, std.os.Libc }
+{
+    let chunk: buf<u8> = std.buf.filled<u8>(4096u64, 0u8)
+    let out: Vec<VsEvent> = Vec.new<VsEvent>()
+    let _ = vs_client_send(fd, mut poller, frame, std.sys.Clock.now() + 1_000_000_000u64)
+    vs_server_step(mut server, mut poller, now_ns, mut std.buf.slice_mut<u8>(mut chunk, 0u64, 4096u64), mut out)
+    out
+}
+
+priv fn rt_next(fd: i32, mut poller: std.sys.Poller, mut rx: std.bytes.Bytes) -> str
+    needs { std.sys.Poll, std.sys.Clock, std.os.Libc }
+{
+    match vs_client_recv(fd, mut poller, mut rx, std.sys.Clock.now() + 1_000_000_000u64) {
+        .Some(.Accepted) => "accepted",
+        .Some(.Exit(code)) => "exit ${code}",
+        .Some(.Refused(why)) => "refused: ${why}",
+        .Some(.Stopping) => "stopping",
+        .None => "closed",
+    }
+}
+
+test "vein server round trip over its private socket, and the directories it refuses" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        std.sys.SystemStdio,
+    } {
+        try {
+            let base: str = ciot_temp_dir("server")?
+            defer { let _ = ciot_remove_tree(base) }
+            std.sys.Fs.create_dir_mode("${base}/open", 0o700u32)?
+            std.sys.Fs.create_dir_mode("${base}/open/vein", 0o700u32)?
+            rt_chmod("${base}/open/vein", 0o750u32)
+            std.sys.Fs.create_dir_mode("${base}/linked", 0o700u32)?
+            std.sys.Fs.symlink("${base}/open", "${base}/linked/vein")?
+            std.sys.Fs.create_dir_mode("${base}/shared", 0o700u32)?
+            rt_chmod("${base}/shared", 0o777u32)
+            let refused: Vec<(str, str, str)> = [
+                ("unset or relative", "run", "not an absolute path"),
+                ("missing", "${base}/none", "does not exist"),
+                ("vein missing", base.clone(), "does not exist"),
+                ("another user's", "/", "another user"),
+                ("group readable", "${base}/open", "open to other users"),
+                ("world writable base", "${base}/shared", "open to other users"),
+                ("symlinked", "${base}/linked", "symlink"),
+            ]
+            for (name, dir, want) in refused {
+                let got: str = rt_dir_refusal(dir)
+                std.test.assert_msg(got.contains(want), "${name}: got [${got}]")
+            }
+
+            let dir: str = try {
+                vs_private_subdir(base, true)?
+            } catch {
+                VsBad { why } => why,
+            }
+            assert dir == "${base}/vein"
+            // A socket left by a crash is replaced; a live server's is not.
+            std.sys.Fs.write("${dir}/sock", std.bytes.of_str(""))?
+            let server: VsServer = try {
+                vs_server_open(dir)?
+            } catch {
+                VsBad { why } => { std.test.fail_msg("open: ${why}"); return },
+            }
+            let second: str = try {
+                let _ = vs_server_open(dir)?
+                ""
+            } catch {
+                VsBad { why } => why,
+            }
+            assert second == "a server is already running"
+            let held: std.os.DirFd = std.os.DirFd.open_dir(dir)?
+            defer std.os.DirFd.close_quiet(move held)
+            assert std.sys.stat_mode(held.fstatat("sock", 0i32)?) & 0o777u16 == 0o600u16
+
+            let poller: std.sys.Poller = std.sys.Poll.open()?
+            let client_poller: std.sys.Poller = std.sys.Poll.open()?
+            let now: u64 = std.sys.Clock.now()
+            let .Some(fd) = vs_client_connect(dir) else { std.test.fail_msg("connect"); return }
+            let events: Vec<VsEvent> = rt_exchange(mut server, mut poller, fd, vs_encode_request(VsRequest.Open(rt_open())), now)
+            assert events.len() == 1u64
+            let conn: u64 = 0u64
+            match events[0u64] {
+                .Open { conn: c, open } => {
+                    conn = c
+                    assert open.cmd == "exit 3" && open.env.len() == 3u64
+                }
+                _ => std.test.assert_msg(false, "not an open request"),
+            }
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            vs_server_reply(mut server, mut poller, conn, VsReply.Accepted, false)
+            assert rt_next(fd, mut client_poller, mut rx) == "accepted"
+            vs_server_reply(mut server, mut poller, conn, VsReply.Exit(3u8), true)
+            assert rt_next(fd, mut client_poller, mut rx) == "exit 3"
+            assert rt_next(fd, mut client_poller, mut rx) == "closed"
+            vs_close_fd(fd)
+
+            // Malformed, silent and vanishing clients: each is answered or dropped, none blocks.
+            let .Some(bad) = vs_client_connect(dir) else { std.test.fail_msg("connect"); return }
+            let junk: std.bytes.Bytes = std.bytes.Bytes.new()
+            junk.push_u32_le(0xFFFF_FFFFu32)
+            assert rt_exchange(mut server, mut poller, bad, junk, now).len() == 0u64
+            assert rt_next(bad, mut client_poller, mut std.bytes.Bytes.new()) == "refused: frame too large"
+            vs_close_fd(bad)
+
+            let .Some(slow) = vs_client_connect(dir) else { std.test.fail_msg("connect"); return }
+            let half: std.bytes.Bytes = std.bytes.Bytes.new()
+            half.push_u32_le(100u32)
+            assert rt_exchange(mut server, mut poller, slow, half, now).len() == 0u64
+            assert server.conns.len() == 1u64 && vs_server_deadline(server) == .Some(now + VS_REQUEST_NS)
+            let _ = rt_exchange(mut server, mut poller, slow, std.bytes.Bytes.new(), now + VS_REQUEST_NS)
+            assert server.conns.len() == 0u64
+            assert rt_next(slow, mut client_poller, mut std.bytes.Bytes.new()) == "refused: timed out"
+            vs_close_fd(slow)
+
+            let .Some(gone) = vs_client_connect(dir) else { std.test.fail_msg("connect"); return }
+            assert rt_exchange(mut server, mut poller, gone, vs_encode_request(VsRequest.Open(rt_open())), now).len() == 1u64
+            vs_close_fd(gone)
+            let after: Vec<VsEvent> = rt_exchange(mut server, mut poller, -1i32, std.bytes.Bytes.new(), now)
+            assert after.len() == 1u64 && after[0u64] is .Gone { .. }
+            assert server.conns.len() == 0u64
+
+            // A command sent whole is never run twice: only a refusal or a shell starts standalone.
+            // Each reply is queued before the client asks; "" is a server that never answers.
+            let cases: Vec<(str, str, str, Option<u8>)> = [
+                ("no answer to a command", "", "exit 3", .Some(1u8)),
+                ("no answer to a shell", "", "", .None),
+                ("refused command", "refused", "exit 3", .None),
+                ("malformed answer to a command", "junk", "exit 3", .Some(1u8)),
+                ("wrong first answer to a command", "exit", "exit 3", .Some(1u8)),
+            ]
+            for (name, reply, cmd, want) in cases {
+                let .Some(asking) = vs_client_connect(dir) else { std.test.fail_msg("connect"); return }
+                let _ = rt_exchange(mut server, mut poller, -1i32, std.bytes.Bytes.new(), now)
+                assert server.conns.len() == 1u64
+                let peer: i32 = server.conns[0u64].fd
+                if reply == "refused" {
+                    assert vs_send_reply(peer, VsReply.Refused("stopping"))
+                } else if reply == "exit" {
+                    assert vs_send_reply(peer, VsReply.Exit(0u8))
+                } else if reply == "junk" {
+                    let junk: std.bytes.Bytes = std.bytes.Bytes.new()
+                    junk.push_u32_le(0xFFFF_FFFFu32)
+                    let _ = vs_send(peer, junk.view_of())
+                }
+                let open: VsOpen = rt_open()
+                open.cmd = cmd.clone()
+                let got: Option<u8> = vs_client_open(asking, move open)
+                std.test.assert_msg(got == want, name.clone())
+                let _ = rt_exchange(mut server, mut poller, -1i32, std.bytes.Bytes.new(), now)
+                assert server.conns.len() == 0u64
+            }
+
+            vs_server_close(move server, mut poller)
+            assert vs_client_connect(dir) is .None
+            std.sys.Poll.close(mut poller)?
+            std.sys.Poll.close(mut client_poller)?
+        } catch {
+            err => fail err,
+        }
+    }
+}
+
+test "vein config watch reports creation, writes and replacement, and nothing for other files" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.os.Libc,
+        BtLinuxSys,
+    } {
+        try {
+            let base: str = ciot_temp_dir("watch")?
+            defer { let _ = ciot_remove_tree(base) }
+            // The directory of the config does not exist yet.
+            let path: str = "${base}/conf/config.toml"
+            let .Some(w) = bt_cfg_watch_open(path) else { std.test.fail_msg("no inotify"); return }
+            assert !bt_cfg_watch_drain(mut w)
+            std.sys.Fs.create_dir_mode("${base}/conf", 0o700u32)?
+            std.test.assert_msg(bt_cfg_watch_drain(mut w), "directory created")
+            std.sys.Fs.write(path, std.bytes.of_str("font_size = 12\n"))?
+            std.test.assert_msg(bt_cfg_watch_drain(mut w), "written")
+            std.sys.Fs.write("${base}/conf/other", std.bytes.of_str("x"))?
+            std.test.assert_msg(!bt_cfg_watch_drain(mut w), "another file")
+            std.sys.Fs.write("${base}/conf/next", std.bytes.of_str("font_size = 13\n"))?
+            std.sys.Fs.rename("${base}/conf/next", path)?
+            std.test.assert_msg(bt_cfg_watch_drain(mut w), "replaced by rename")
+            std.sys.Fs.remove(path)?
+            std.test.assert_msg(bt_cfg_watch_drain(mut w), "removed")
+            vs_close_fd(w.fd)
+        } catch {
+            std.sys.IoError { .. } => { std.test.assert_msg(false, "filesystem") },
+        }
+    }
+}
+
+test "vein line mode is checked after pane activity and then left alone" {
+    let ms: u64 = 1_000_000u64
+    let c: BtPwCheck = BtPwCheck {}
+    std.test.assert_msg(!bt_pw_due(mut c, 1000u64 * ms), "idle pane")
+    // (activity at, the instants checks then run)
+    let cases: [(u64, [u64; 6]); 2] = [
+        (1000u64, [1000u64, 1050u64, 1150u64, 1350u64, 1750u64, 2550u64]),
+        (2560u64, [2600u64, 2650u64, 2750u64, 2950u64, 3350u64, 4150u64]),
+    ]
+    for (at, checks) in cases {
+        bt_pw_activity(mut c, at * ms)
+        for want in checks {
+            std.test.assert_msg(c.next_ns == want * ms, "after ${at} ms: next ${c.next_ns / ms} ms, want ${want} ms")
+            assert !bt_pw_due(mut c, want * ms - 1u64)
+            assert bt_pw_due(mut c, want * ms)
+        }
+        std.test.assert_msg(c.next_ns == 0u64, "after ${at} ms the pane is left alone")
+    }
+}

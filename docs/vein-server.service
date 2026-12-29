@@ -1,0 +1,16 @@
+# Sample only: nothing installs this. To use it, copy to ~/.config/systemd/user/, adjust ExecStart,
+# and `systemctl --user enable --now vein-server`. The session must export WAYLAND_DISPLAY to
+# systemd (`systemctl --user import-environment WAYLAND_DISPLAY`).
+[Unit]
+Description=Vein resident terminal server
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/vein --server
+ExecStop=%h/.local/bin/vein --server-stop
+# A crash has already closed every window; start clean for the next one.
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

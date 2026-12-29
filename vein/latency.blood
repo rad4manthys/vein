@@ -1,0 +1,46 @@
+/// Key-to-present latency trace, off unless `VEIN_LATENCY=<keys>` is set. Keys are made inside
+/// the process and go down the same path as the compositor's, one at a time: a sample runs from
+/// handing the key to the app until the present call returns for the frame that shows the
+/// shell's echo (the cursor moved). It covers input handling, PTY round trip, VT, drawing and
+/// present. It does not cover the compositor delivering the key, compositing, or scanout.
+namespace vein
+
+priv const LAT_MAX_KEYS: u64 = 10000u64
+priv const LAT_TIMEOUT_NS: u64 = 1_000_000_000u64
+
+priv struct BtLatency {
+    priv left: u64 = 0u64,
+    priv sent: u64 = 0u64,
+    /// When the key in flight was injected, or `0` with none.
+    priv key_ns: u64 = 0u64,
+    priv cursor: (u64, u64),
+    priv next_ns: u64 = 0u64,
+    priv lost: u64 = 0u64,
+    priv samples_us: Vec<u64> = [],
+}
+
+priv fn lat_keys(raw: Option<str>) -> u64 {
+    let .Some(s) = raw else { return 0u64 }
+    let n: u64 = (try std.num.parse_u64(s)).ok() ?? 0u64
+    std.num.min(n, LAT_MAX_KEYS)
+}
+
+/// Gap before the next key: varied so keys do not stay in phase with the display's refresh.
+priv fn lat_gap_ns(sent: u64) -> u64 {
+    20_000_000u64 + (sent % 11u64) * 1_300_000u64
+}
+
+/// The nearest-rank `pct`th percentile of sorted samples, or `0` with none.
+priv fn lat_percentile(sorted: [u64], pct: u64) -> u64 {
+    if sorted.len() == 0u64 {
+        return 0u64
+    }
+    let rank: u64 = (sorted.len() * pct + 99u64) / 100u64
+    sorted[std.num.min(std.num.max(rank, 1u64), sorted.len()) - 1u64]
+}
+
+priv fn lat_report(mut lat: BtLatency) -> str {
+    lat.samples_us.sort()
+    let v: [u64] = lat.samples_us.view_of()
+    "vein latency: key to present, n=${v.len()} lost=${lat.lost} p50=${lat_percentile(v, 50u64)}us p99=${lat_percentile(v, 99u64)}us max=${lat_percentile(v, 100u64)}us\n"
+}

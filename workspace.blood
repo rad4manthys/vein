@@ -1,0 +1,9 @@
+Workspace {
+    members: ["vein", "vendor/ui", "vendor/ui/authority", "vendor/ui/doc", "vendor/ui/handoff", "vendor/ui/render_plan", "vendor/ui/tokens", "vendor/ui/terminal", "vendor/ui/desktop", "vendor/vt", "vendor/terminal"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    toolchain: "0.0.26"
+}

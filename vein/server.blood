@@ -1,0 +1,588 @@
+/// Sockets of resident mode: the private runtime directory, the server's connections and the
+/// client's side of the exchange. The wire format is `proto.blood`.
+///
+/// The server's descriptors are all non-blocking and are served from the PTY worker thread, so a
+/// slow or hostile peer cannot hold up a window. Nothing here logs what a peer sent.
+namespace vein
+
+/// How long a peer may take to deliver its request, and the client to get its first answer.
+priv const VS_REQUEST_NS: u64 = 2_000_000_000u64
+priv const VS_ANSWER_NS: u64 = 3_000_000_000u64
+/// Connections that have not finished their request, and connections in all.
+priv const VS_MAX_PENDING: u64 = 16u64
+priv const VS_MAX_CONNS: u64 = 64u64
+/// Poller tokens: above every PTY token.
+priv const VS_TOKEN_LISTENER: u64 = 281_474_976_710_656u64
+priv const VS_TOKEN_AGENT: u64 = 562_949_953_421_312u64
+
+priv struct VsConn {
+    id: u64,
+    fd: i32,
+    rx: std.bytes.Bytes,
+    /// When an unfinished request is given up on; 0 once it has arrived.
+    deadline_ns: u64,
+}
+
+priv struct VsServer {
+    listener: i32,
+    lock: i32,
+    path: str,
+    euid: u32,
+    conns: Vec<VsConn>,
+    next_id: u64,
+    registered: bool,
+    /// The listener's poller token; a connection's is this plus its id.
+    token_base: u64,
+    /// The agent socket: one event per connection, and nothing else is accepted.
+    agent: bool,
+    /// Accepting stops until this instant after `accept` fails for want of a descriptor.
+    paused_until_ns: u64,
+}
+
+priv enum VsEvent {
+    Open { conn: u64, open: VsOpen },
+    Stop { conn: u64 },
+    /// An accepted connection closed or broke the protocol: its windows go with it.
+    Gone { conn: u64 },
+    Agent(VsAgentEvent),
+}
+
+priv fn vs_close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+/// `.Ok(n)` is bytes read, 0 at end of stream; `.Err` carries the errno.
+priv fn vs_recv(raw: i32, mut into: [u8]) -> Result<u64, i32> needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let got: Result<u64, i32> = try {
+        .Ok(std.os.recv(fd, mut into)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+priv fn vs_send(raw: i32, bytes: [u8]) -> Result<u64, i32> needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let put: Result<u64, i32> = try {
+        .Ok(std.os.send(fd, bytes)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let _ = std.os.into_raw(move fd)
+    put
+}
+
+/// Whether the other end of `raw` runs as this user.
+priv fn vs_same_user(raw: i32, euid: u32) -> bool needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let same: bool = try {
+        std.os.UnixPeer.uid(std.os.unix_peer(fd)?) == euid
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    same
+}
+
+/// Refuses a directory that is a symlink, not a directory, another user's, or open to others
+/// through any bit of `forbidden`.
+priv fn vs_check_dir(path: str, euid: u32, forbidden: u16) needs { std.os.Libc } fails { VsBad } {
+    try {
+        let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let st: std.sys.CStat = dir.fstatat(".", 0i32)?
+        if std.sys.stat_uid(st) != euid {
+            fail VsBad { why: "${path} belongs to another user" }
+        }
+        if (std.sys.stat_mode(st) & forbidden) != 0u16 {
+            fail VsBad { why: "${path} is open to other users" }
+        }
+    } catch {
+        VsBad { why } => fail VsBad { why },
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                fail VsBad { why: "${path} does not exist" }
+            }
+            fail VsBad { why: "${path} is not a directory that can be opened (a symlink?)" }
+        },
+    }
+}
+
+/// `$XDG_RUNTIME_DIR/vein`, or `$VEIN_RUNTIME_DIR/vein` for tests and benchmarks. Never `/tmp`
+/// by itself. `create` makes the `vein` directory; its parent must already exist and be private.
+priv fn vs_runtime_dir(create: bool) -> str needs { std.sys.Env, std.os.Libc } fails { VsBad } {
+    let base: str = match std.sys.Env.var_non_empty("VEIN_RUNTIME_DIR") {
+        .Some(dir) => dir,
+        .None => match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+            .Some(dir) => dir,
+            .None => fail VsBad { why: "XDG_RUNTIME_DIR is not set" },
+        },
+    }
+    vs_private_subdir(base, create)?
+}
+
+priv fn vs_private_subdir(base: str, create: bool) -> str needs { std.os.Libc } fails { VsBad } {
+    if !base.starts_with("/") {
+        fail VsBad { why: "the runtime directory is not an absolute path" }
+    }
+    let .Some(euid) = std.os.current_euid() else { fail VsBad { why: "no user id on this system" } }
+    vs_check_dir(base, euid, 0o022u16)?
+    let dir: str = std.text.concat(base, "/vein")
+    if create {
+        try {
+            let parent: std.os.DirFd = std.os.DirFd.open_dir_nofollow(base)?
+            defer std.os.DirFd.close_quiet(move parent)
+            try {
+                parent.mkdir_at_bytes(std.bytes.of_str("vein").view_of(), 0o700u32)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code != std.os.EEXIST {
+                        fail std.os.Errno { code }
+                    }
+                },
+            }
+        } catch {
+            std.os.Errno { .. } => fail VsBad { why: "cannot create ${dir}" },
+        }
+    }
+    vs_check_dir(dir, euid, 0o077u16)?
+    dir
+}
+
+/// Listens on `dir/sock`, which [[vs_runtime_dir]] has checked. The lock file is held for the
+/// server's life: only its holder may remove a socket left behind by a crash, so two servers
+/// starting at once cannot both unlink and bind.
+priv fn vs_server_open(dir: str) -> VsServer needs { std.os.Libc } fails { VsBad } {
+    let .Some(euid) = std.os.current_euid() else { fail VsBad { why: "no user id on this system" } }
+    let lock: i32 = try {
+        let flags: i32 = std.os.O_RDWR | std.os.O_CREAT | std.os.O_CLOEXEC | std.os.o_nofollow()
+        std.os.into_raw(std.os.open(std.text.concat(dir, "/lock"), flags, 0o600u32)?)
+    } catch {
+        std.os.Errno { .. } => fail VsBad { why: "cannot open ${dir}/lock" },
+    }
+    let held: bool = try {
+        let _ = std.os.Libc.flock(lock, std.os.LOCK_EX | std.os.LOCK_NB)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !held {
+        vs_close_fd(lock)
+        fail VsBad { why: "a server is already running" }
+    }
+    vs_listen(std.text.concat(dir, "/sock"), lock, euid, VS_TOKEN_LISTENER, false, 16i32)?
+}
+
+/// Listens on `dir/agent-<pid>.sock`. The path is this process's alone, so no lock is needed; the
+/// sockets of processes that are gone are removed first.
+priv fn vs_agent_open(dir: str, pid: u64) -> VsServer needs { std.os.Libc, std.sys.Fs, std.Log } fails { VsBad } {
+    let .Some(euid) = std.os.current_euid() else { fail VsBad { why: "no user id on this system" } }
+    vs_remove_dead_sockets(dir)
+    vs_listen("${dir}/agent-${pid}.sock", -1i32, euid, VS_TOKEN_AGENT, true, 64i32)?
+}
+
+priv fn vs_remove_dead_sockets(dir: str) needs { std.os.Libc, std.sys.Fs, std.Log } {
+    try {
+        for entry in std.sys.Fs.list(dir)? {
+            let name: str = entry.name.clone()
+            if name.starts_with("agent-") && name.ends_with(".sock") {
+                let pid: str = name[6u64..(name.len() - 5u64)].clone()
+                if !pid.is_empty() && !std.sys.Fs.exists("/proc/${pid}")? {
+                    let _ = (try std.os.Libc.unlink("${dir}/${name}")).ok()
+                }
+            }
+        }
+    } catch {
+        // They only clutter the directory: the next start tries again.
+        err => std.Log.log(.Debug, "vein", "dead sockets stay: ${std.text.show(err)}", []),
+    }
+}
+
+/// Takes `lock` over, closing it on failure; -1 is none.
+priv fn vs_listen(path: str, lock: i32, euid: u32, token_base: u64, agent: bool, backlog: i32) -> VsServer
+    needs { std.os.Libc } fails { VsBad }
+{
+    // Usually there is nothing to remove.
+    let _ = (try std.os.Libc.unlink(path)).ok()
+    let listener: i32 = try {
+        let fd: std.os.Fd = std.os.unix_listen_with_mode(path, backlog, 0o600u32)?
+        std.os.into_raw(move fd)
+    } catch {
+        std.os.Errno { code } => {
+            vs_close_fd(lock)
+            fail VsBad { why: "cannot listen on ${path} (errno ${code})" }
+        },
+    }
+    try {
+        std.os.fcntl_nonblocking(listener, true)?
+    } catch {
+        std.os.Errno { .. } => {
+            vs_close_fd(listener)
+            vs_close_fd(lock)
+            fail VsBad { why: "cannot set up the socket" }
+        },
+    }
+    VsServer { listener, lock, path: path.clone(), euid, conns: Vec.new<VsConn>(), next_id: 1u64, registered: false, token_base, agent, paused_until_ns: 0u64 }
+}
+
+/// False when the poller refused the descriptor.
+priv fn vs_watch(mut poller: std.sys.Poller, fd: i32, token: u64) -> bool needs { std.sys.Poll } {
+    (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))).is_ok()
+}
+
+priv fn vs_unwatch(mut poller: std.sys.Poller, fd: i32) -> bool needs { std.sys.Poll } {
+    (try std.sys.Poll.deregister(mut poller, fd)).is_ok()
+}
+
+priv fn vs_drop_conn(mut s: VsServer, mut poller: std.sys.Poller, i: u64) needs { std.sys.Poll, std.os.Libc } {
+    if s.conns.try_remove(i) is .Some(conn) {
+        let _ = vs_unwatch(mut poller, conn.fd)
+        vs_close_fd(conn.fd)
+    }
+}
+
+/// One frame fits the socket buffer; a peer that lets it fill loses the connection.
+priv fn vs_send_reply(fd: i32, reply: VsReply) -> bool needs { std.os.Libc } {
+    let frame: std.bytes.Bytes = vs_encode_reply(reply)
+    match vs_send(fd, frame.view_of()) {
+        .Ok(n) => n == frame.len(),
+        .Err(_) => false,
+    }
+}
+
+priv fn vs_server_reply(mut s: VsServer, mut poller: std.sys.Poller, conn: u64, reply: VsReply, close: bool)
+    needs { std.sys.Poll, std.os.Libc }
+{
+    for i in 0u64..s.conns.len() {
+        if s.conns[i].id == conn {
+            let sent: bool = vs_send_reply(s.conns[i].fd, reply)
+            // A server being stopped keeps the connection open, so its end marks the exit.
+            if close || !sent {
+                vs_drop_conn(mut s, mut poller, i)
+            }
+            return
+        }
+    }
+}
+
+priv fn vs_accept(mut s: VsServer, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Poll, std.os.Libc } {
+    if !s.registered && now_ns >= s.paused_until_ns {
+        s.registered = vs_watch(mut poller, s.listener, s.token_base)
+    }
+    while s.registered {
+        let listener: std.os.Fd = std.os.from_raw(s.listener)
+        let got: Result<i32, i32> = try {
+            .Ok(std.os.into_raw(std.os.accept_nonblocking(listener)?))
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        let _ = std.os.into_raw(move listener)
+        match got {
+            .Ok(fd) => {
+                let pending: u64 = 0u64
+                for i in 0u64..s.conns.len() {
+                    if s.conns[i].deadline_ns != 0u64 {
+                        pending += 1u64
+                    }
+                }
+                if pending >= VS_MAX_PENDING || s.conns.len() >= VS_MAX_CONNS || !vs_same_user(fd, s.euid) {
+                    vs_close_fd(fd)
+                    continue
+                }
+                let id: u64 = s.next_id
+                s.next_id += 1u64
+                // An unwatched connection would never be read.
+                if !vs_watch(mut poller, fd, s.token_base + id) {
+                    vs_close_fd(fd)
+                    continue
+                }
+                s.conns.push(VsConn { id, fd, rx: std.bytes.Bytes.new(), deadline_ns: now_ns.saturating_add(VS_REQUEST_NS) })
+            }
+            .Err(code) => {
+                if code == std.os.EAGAIN {
+                    return
+                }
+                // The listener would stay readable and spin the thread.
+                let _ = vs_unwatch(mut poller, s.listener)
+                s.registered = false
+                s.paused_until_ns = now_ns.saturating_add(500_000_000u64)
+            }
+        }
+    }
+}
+
+/// Reads what connection `i` has. `.None` leaves it open; `.Some` says it is to be closed.
+priv fn vs_read_conn(mut s: VsServer, i: u64, mut chunk: [u8], mut out: Vec<VsEvent>) -> Option<bool> needs { std.os.Libc } {
+    let fd: i32 = s.conns[i].fd
+    let id: u64 = s.conns[i].id
+    loop {
+        let got: u64 = match vs_recv(fd, mut chunk) {
+            .Ok(n) => n,
+            .Err(code) => {
+                if code == std.os.EAGAIN {
+                    return .None
+                }
+                0u64
+            }
+        }
+        // End of stream, or anything after the one request.
+        if got == 0u64 || s.conns[i].deadline_ns == 0u64 {
+            if s.conns[i].deadline_ns == 0u64 {
+                out.push(VsEvent.Gone { conn: id })
+            }
+            return .Some(true)
+        }
+        s.conns[i].rx.push_bytes(chunk[0u64..got])
+        try {
+            if vs_body_len(s.conns[i].rx.view_of(), if s.agent { VS_MAX_AGENT } else { VS_MAX_REQUEST })? is .Some(len) {
+                if s.conns[i].rx.len() > 4u64 + len {
+                    fail VsBad { why: "trailing bytes" }
+                }
+                if s.conns[i].rx.len() == 4u64 + len {
+                    let body: [u8] = s.conns[i].rx.view_of()[4u64..(4u64 + len)]
+                    if s.agent {
+                        out.push(VsEvent.Agent(vs_decode_agent(body)?))
+                        return .Some(true)
+                    }
+                    let event: VsEvent = match vs_decode_request(body)? {
+                        .Open(open) => VsEvent.Open { conn: id, open: move open },
+                        .Stop => VsEvent.Stop { conn: id },
+                    }
+                    out.push(move event)
+                    s.conns[i].deadline_ns = 0u64
+                    s.conns[i].rx = std.bytes.Bytes.new()
+                }
+            }
+        } catch {
+            VsBad { why } => {
+                let _ = vs_send_reply(fd, VsReply.Refused(why))
+                return .Some(true)
+            },
+        }
+    }
+}
+
+/// Accepts, reads and expires: never blocks.
+priv fn vs_server_step(mut s: VsServer, mut poller: std.sys.Poller, now_ns: u64, mut chunk: [u8], mut out: Vec<VsEvent>)
+    needs { std.sys.Poll, std.os.Libc }
+{
+    vs_accept(mut s, mut poller, now_ns)
+    let i: u64 = 0u64
+    while i < s.conns.len() {
+        let close: bool = match vs_read_conn(mut s, i, mut chunk, mut out) {
+            .Some(c) => c,
+            .None => false,
+        }
+        if close {
+            vs_drop_conn(mut s, mut poller, i)
+        } else if s.conns[i].deadline_ns != 0u64 && now_ns >= s.conns[i].deadline_ns {
+            let _ = vs_send_reply(s.conns[i].fd, VsReply.Refused("timed out"))
+            vs_drop_conn(mut s, mut poller, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// The next instant [[vs_server_step]] has work to do without a readable descriptor.
+priv fn vs_server_deadline(s: VsServer) -> Option<u64> {
+    let next: u64 = if s.registered { 0u64 } else { s.paused_until_ns }
+    for i in 0u64..s.conns.len() {
+        let at: u64 = s.conns[i].deadline_ns
+        if at != 0u64 && (next == 0u64 || at < next) {
+            next = at
+        }
+    }
+    if next == 0u64 { .None } else { .Some(next) }
+}
+
+priv fn vs_server_close(move s: VsServer, mut poller: std.sys.Poller) needs { std.sys.Poll, std.os.Libc } {
+    let VsServer { listener, lock, path, conns, .. } = move s
+    for conn in move conns {
+        let _ = vs_unwatch(mut poller, conn.fd)
+        vs_close_fd(conn.fd)
+    }
+    let _ = (try std.os.Libc.unlink(path)).ok()
+    let _ = vs_unwatch(mut poller, listener)
+    vs_close_fd(listener)
+    vs_close_fd(lock)
+}
+
+/// A connection to the server in `dir`, checked to run as this user. `.None` when there is none.
+priv fn vs_client_connect(dir: str) -> Option<i32> needs { std.os.Libc } {
+    vs_connect_path(std.text.concat(dir, "/sock"))
+}
+
+/// A connection to the socket at `path`, if this user's process holds the other end.
+priv fn vs_connect_path(path: str) -> Option<i32> needs { std.os.Libc } {
+    let .Some(euid) = std.os.current_euid() else { return .None }
+    let fd: i32 = try {
+        // Non-blocking: a server with a full backlog must not stall the client.
+        let conn: std.os.Fd = std.os.unix_connect_nonblocking(path)?
+        std.os.into_raw(move conn)
+    } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    if !vs_same_user(fd, euid) {
+        vs_close_fd(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+/// Waits until `fd` is ready for `interest` or `deadline_ns` passes (0 waits without limit).
+priv fn vs_wait_fd(mut poller: std.sys.Poller, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let timeout: Option<u64> = if deadline_ns == 0u64 {
+        .None
+    } else {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return false
+        }
+        .Some(deadline_ns - now)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(2u64)
+    try {
+        let _ = std.sys.Poll.wait(mut poller, mut events, timeout)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn vs_client_send(fd: i32, mut poller: std.sys.Poller, frame: std.bytes.Bytes, deadline_ns: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock, std.os.Libc }
+{
+    let sent: u64 = 0u64
+    let writing: bool = try {
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    while writing && sent < frame.len() {
+        match vs_send(fd, frame.view_of()[sent..frame.len()]) {
+            .Ok(n) => sent += n,
+            .Err(code) => {
+                if code != std.os.EAGAIN || !vs_wait_fd(mut poller, deadline_ns) {
+                    break
+                }
+            }
+        }
+    }
+    let _ = vs_unwatch(mut poller, fd)
+    sent == frame.len()
+}
+
+/// The next reply, or `.None` at end of stream, on a malformed frame or past `deadline_ns`.
+priv fn vs_client_recv(fd: i32, mut poller: std.sys.Poller, mut rx: std.bytes.Bytes, deadline_ns: u64) -> Option<VsReply>
+    needs { std.sys.Poll, std.sys.Clock, std.os.Libc }
+{
+    if !vs_watch(mut poller, fd, 2u64) {
+        return .None
+    }
+    defer { let _ = vs_unwatch(mut poller, fd) }
+    loop {
+        try {
+            if vs_body_len(rx.view_of(), VS_MAX_REPLY)? is .Some(len) && rx.len() >= 4u64 + len {
+                let reply: VsReply = vs_decode_reply(rx.view_of()[4u64..(4u64 + len)])?
+                let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+                rest.push_bytes(rx.view_of()[(4u64 + len)..rx.len()])
+                rx = move rest
+                return .Some(move reply)
+            }
+        } catch {
+            VsBad { .. } => return .None,
+        }
+        let chunk: [u8; 256] = [0u8; 256]
+        match vs_recv(fd, mut chunk) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .None
+                }
+                rx.push_bytes(chunk[0u64..n])
+            }
+            .Err(code) => {
+                if code != std.os.EAGAIN || !vs_wait_fd(mut poller, deadline_ns) {
+                    return .None
+                }
+            }
+        }
+    }
+}
+
+/// What to do when a request got no usable answer. A command sent whole may already be running in
+/// the server, and may not be safe to repeat: fail. Otherwise `.None`, start standalone.
+priv fn vs_unanswered(ran_maybe: bool) -> Option<u8> needs { std.sys.Stdio } {
+    if !ran_maybe {
+        return .None
+    }
+    dm_write_stderr("vein: no usable answer from the server; the command may have run there, so it is not run again\n")
+    .Some(1u8)
+}
+
+/// Asks the server for a window and waits for it to close. `.None` means the caller starts
+/// standalone; closing the connection tells a late server to drop its window.
+priv fn vs_client_open(fd: i32, move open: VsOpen) -> Option<u8>
+    needs { std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.Stdio }
+{
+    defer vs_close_fd(fd)
+    let has_command: bool = !open.cmd.is_empty()
+    let ran_maybe: bool = false
+    try {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = dm_close_quiet(mut poller) }
+        let deadline: u64 = std.sys.Clock.now().saturating_add(VS_ANSWER_NS)
+        let frame: std.bytes.Bytes = vs_encode_request(VsRequest.Open(move open))
+        if frame.len() > 4u64 + VS_MAX_REQUEST || !vs_client_send(fd, mut poller, frame, deadline) {
+            return .None
+        }
+        ran_maybe = has_command
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let .Some(first) = vs_client_recv(fd, mut poller, mut rx, deadline) else { return vs_unanswered(ran_maybe) }
+        match first {
+            .Accepted => {}
+            .Refused(why) => {
+                dm_write_stderr("vein: server refused (${why}); starting standalone\n")
+                return .None
+            }
+            .Exit(_) | .Stopping => return vs_unanswered(ran_maybe),
+        }
+        if vs_client_recv(fd, mut poller, mut rx, 0u64) is .Some(reply) && reply is .Exit(code) {
+            return .Some(code)
+        }
+        dm_write_stderr("vein: the server went away\n")
+        .Some(1u8)
+    } catch {
+        std.sys.IoError { .. } => vs_unanswered(ran_maybe),
+    }
+}
+
+/// `vein --server-stop`: returns once the server has closed the connection by exiting.
+priv fn vs_client_stop(fd: i32) -> bool needs { std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    defer vs_close_fd(fd)
+    try {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = dm_close_quiet(mut poller) }
+        let deadline: u64 = std.sys.Clock.now().saturating_add(VS_ANSWER_NS)
+        if !vs_client_send(fd, mut poller, vs_encode_request(VsRequest.Stop), deadline) {
+            return false
+        }
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !(vs_client_recv(fd, mut poller, mut rx, deadline) is .Some(.Stopping)) {
+            return false
+        }
+        let _ = vs_client_recv(fd, mut poller, mut rx, deadline)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn dm_close_quiet(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    (try std.sys.Poll.close(mut poller)).is_ok()
+}

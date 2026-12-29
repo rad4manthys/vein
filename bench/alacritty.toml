@@ -1,0 +1,7 @@
+[font]
+size = 11
+normal = { family = "JetBrainsMono Nerd Font Mono", style = "Regular" }
+[window]
+dimensions = { columns = 120, lines = 40 }
+[scrolling]
+history = 10000

@@ -1,0 +1,16 @@
+/// Builds and runs `linux/fallback_test.c`: which face a missing codepoint draws from, and that
+/// the codepoint cache stays bounded. Paths are relative to the workspace root. Needs Clang,
+/// the FreeType and Fontconfig headers, and CJK, symbol, Nerd and colour emoji fonts.
+namespace ui
+
+test "Linux font fallback picks a covering face per codepoint and bounds its cache" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_fallback")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin: str = td.join("fallback_test")?
+        let build: str = "clang -std=c23 -Wall -Wextra -Werror $$(pkg-config --cflags freetype2 fontconfig) vendor/ui/linux/fallback_test.c -o '${bin}' $$(pkg-config --libs freetype2 fontconfig)"
+        let _ = std.sys.Process.run(std.sys.shell_command(build))?
+        let _ = std.sys.Process.run(std.sys.command(bin))?
+    }
+}
