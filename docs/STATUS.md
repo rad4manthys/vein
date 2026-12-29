@@ -22,6 +22,9 @@ A width change clears a waiting shell prompt before reflow, so no ghost copies s
 `font_weight` and Settings > Text > Weight: live switching checked in a normal and a `--server` window;
 opening time unchanged (278 ms to a visible prompt before and after, n=7). Not checked: clicking the control.
 
+2026-12-29: Memory: a 64 MB block reserved by wgpu-native explains 114 MB per window; an optional
+patched library (`tools/wgpu-native-low-memory.patch`, root `README.md`) gives 52 MB at equal speed.
+
 Gate: check ok; tests `vein`, `ui.terminal`, `ui.kit`, Linux fallback pass; `blood lint` exits 1
 on upstream warnings only. Upstream `ui` tests (`vendor/PATCHES.md`): 5 fail, 4 of them also on the
 untouched tag; the fifth is a font-alias test (M1).

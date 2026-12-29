@@ -34,7 +34,7 @@ Machine: Ryzen 7 5700X, RTX 3070 (driver 620.85.02), Arch Linux (kernel 7.3.11),
 - **Printing text:** Vein wins or ties every test. It takes 36 to 80% less time than Alacritty in the seven that are not tied.
 - **Searching:** the new setup is 1.6 to 15 times as fast. Most of that comes from the search tools, not from the terminal.
 - **Opening a window:** normal Vein is **slower** than Alacritty. Background mode is about twice as fast as Alacritty.
-- **Memory:** Vein uses **more** than Alacritty and far more than Foot.
+- **Memory:** Vein uses **more** than Alacritty (52 MB against 42) and far more than Foot. That needs [one small library change](#optional-use-less-memory). Without it, a window can take 114 MB.
 
 ### Opening a window
 
@@ -132,10 +132,13 @@ All times in ms.
 
 | | Alacritty | Kitty | Foot | Vein | Vein, background mode |
 |---|---|---|---|---|---|
-| Memory (PSS) | 44 MB | 62 MB | **9 MB** | 114 MB | 117 MB |
-| Idle CPU, % of one core | 0.01 | 0.00 | 0.00 | 0.01 | 0.01 |
+| Memory (PSS), Vein with the low-memory library | 42 MB | 62 MB | **9 MB** | 52 MB | 58 MB |
+| Memory (PSS), Vein with the normal library | | | | 114 MB | 117 MB |
+| Idle CPU, % of one core | 0.00 | 0.00 | 0.00 | 0.01 | 0.01 |
 
-Vein's memory varies between sittings. On the same day, the same programs measured from 53 to 164 MB, and older builds moved in the same way, so the graphics driver's state seems to matter more than the version. The table shows the published build.
+The difference is one 64 MB block. Vein draws through wgpu-native, which reserves that block to send data to the graphics card and gives programs no way to ask for less. On this card, about three windows fit the block into a small shared area on the card, where it does not count as RAM. Every window after that puts it in normal RAM. The low-memory library starts with a 4 MB block instead.
+
+With my own font and window size, a new window went from 129 MB to 65 MB. Printing, opening and typing speed stayed the same ([measurements](docs/BENCHMARKING.md#low-memory-wgpu-native-2026-12-29)). The other tables on this page were measured with the normal library.
 
 ### How far to trust this
 
@@ -160,6 +163,27 @@ git clone https://github.com/rad4manthys/vein && cd vein
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/tools/wgpu-clang"
 blood build vein.main -o target/vein
 target/vein
+```
+
+### Optional: use less memory
+
+This builds wgpu-native with one line changed, so that it reserves 4 MB instead of 64 MB. It needs Rust and libclang, and takes under a minute here. Run it from Vein's folder, then open a new window:
+
+```sh
+vein=$PWD
+git clone --depth 1 --branch v29.0.1.1 --recurse-submodules https://github.com/gfx-rs/wgpu-native /tmp/wgpu-native
+cd /tmp/wgpu-native
+git apply "$vein/tools/wgpu-native-low-memory.patch"
+cargo build --release --locked
+lib=~/.local/wgpu-native/lib
+cp -n $lib/libwgpu_native.so $lib/libwgpu_native.so.stock
+install -m 755 target/release/libwgpu_native.so $lib/new.so && mv $lib/new.so $lib/libwgpu_native.so
+```
+
+To undo it (replacing the file with `mv` keeps open windows safe):
+
+```sh
+cd ~/.local/wgpu-native/lib && cp libwgpu_native.so.stock new.so && mv new.so libwgpu_native.so
 ```
 
 ## Use

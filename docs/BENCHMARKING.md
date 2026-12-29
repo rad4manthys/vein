@@ -83,10 +83,39 @@ CPU left); Vein's own threads switch a few times with no periodic timer.
 
 ## Published build, 2026-12-29
 
-The tables in the root `README.md` come from this build. PSS was 114 MB standalone and 117 MB resident
-in five runs in a row, against 53-63 MB earlier the same day. Six builds from that day, measured one
-after another, gave 119-164 MB, last night's included, so this is not a regression of one build. The
-cause is not known; compare PSS only within one sitting.
+The tables in the root `README.md` come from this build, with the stock wgpu-native. PSS was 114 MB
+standalone and 117 MB resident in five runs in a row, against 53-63 MB earlier the same day. Not a
+regression of one build: six builds of that day gave 119-164 MB one after another.
+
+Cause: wgpu's default `MemoryHints::Performance` makes the allocator reserve a 64 MB host block, and
+wgpu-native has no way to set the hint. With room in the card's 256 MB BAR1 window the block is mapped
+from `/dev/nvidia0` and PSS does not count it; once that window is full (three Vein windows here) it
+falls back to system memory (`/dev/nvidiactl`) and does. Transparent huge pages and malloc arenas were
+ruled out: 2 MB at most.
+
+## Low-memory wgpu-native, 2026-12-29
+
+`tools/wgpu-native-low-memory.patch` sets `MemoryHints::MemoryUsage` (4 MB host and 8 MB device blocks
+to start). Stock and patched were built from the same v29.0.1.1 source with the same toolchain and run
+in alternation with the same Vein binary.
+
+| | stock | patched |
+|---|---|---|
+| PSS, new window, own config, MB | 129 | 65 |
+| PSS after heavy output, MB | 145 | 81-84 |
+| PSS, each of four windows, MB | 120 | 56-64 |
+| card memory per window, MB | 150-160 | 56 |
+| first visible frame, ms (n=9, twice) | 316, 312 | 301, 296 |
+| the same, resident | 84, 87 | 86, 84 |
+| key to present p50, us (six runs of 300) | 258-311 | 256-279 |
+| key to present p99, us | 661-983 | 649-739 |
+
+vtebench: equal within the spread of two runs on all twelve rows. Headless screenshots of four views
+are byte-identical. An earlier set of seven latency runs had three patched ones at p50 340-471 us; the
+six above did not repeat that. Once, two of four patched windows held 18 MB more private memory
+(98 MB); not reproduced. A 16 MB host block (`Manual`) gave the same PSS and latency as 4 MB.
+With `bench/run.sh --only idle` (three runs): 52 MB standalone, 58 MB resident. Not measured: frame
+pacing while scrolling, and hours of use.
 
 ## Latency
 
