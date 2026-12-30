@@ -149,7 +149,7 @@ test "an editor that cannot run or fails at once is reported" {
 
 /// Runs the view's next read and takes its reply in, as the main loop does.
 priv fn cedt_read(mut app: BtApp) -> bool
-    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.Log, std.sys.Clock, std.sys.Poll }
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.Log, std.sys.Clock, std.sys.Poll, std.sys.Process }
 {
     let .Some(job) = bt_code_job(mut app, std.sys.Clock.now()) else { return false }
     let mux: BtMux = BtMux.None
@@ -182,7 +182,7 @@ priv fn cedt_pump(mut app: BtApp) -> bool
 }
 
 priv fn cedt_edit(mut app: BtApp) -> bool
-    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.Log, std.sys.Clock, std.sys.Poll }
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.Log, std.sys.Clock, std.sys.Poll, std.sys.Process }
 {
     code_ask_edit(mut app.wins[0u64].model.code[0u64])
     cedt_read(mut app) && code_editor_pane(app.wins[0u64].model) is .Some(_)

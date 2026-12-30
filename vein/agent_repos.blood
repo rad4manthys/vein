@@ -1,0 +1,129 @@
+/// The Git repositories a pane's agent works in, as its events name them: roots only, held in
+/// memory, per pane, until the pane closes: they are reviewed after the agent is done. Pure: no
+/// I/O. `agent_repos_find.blood` is the hook's side.
+namespace vein
+
+priv const AGENT_REPOS_MAX: u64 = 16u64
+priv const AGENT_MAX_ROOT: u64 = 4_096u64
+
+/// One repository of a pane's agent.
+@derive(Eq, Show)
+priv struct AgentRepo {
+    /// Absolute and normalized. Untrusted text: clean it before showing it.
+    priv root: str,
+    /// Event time (monotonic) of the last work there, or of first sight.
+    priv touched_ns: u64,
+}
+
+/// A root as an event names it.
+@derive(Eq, Show)
+priv struct AgentRoot {
+    priv root: str,
+    /// The agent did something there. Otherwise it is only the directory it stands in, which is
+    /// recorded once and never moved up.
+    priv worked: bool,
+}
+
+/// The pane's repositories, last worked in first. For the view.
+priv fn agent_repos(p: AgentPane) -> Vec<AgentRepo> {
+    p.repos.clone()
+}
+
+priv fn agent_root_ok(root: str) -> bool {
+    root.starts_with("/") && root.len() <= AGENT_MAX_ROOT && !root.contains("\0")
+}
+
+priv fn agent_repos_add(mut list: Vec<AgentRepo>, root: str, worked: bool, at_ns: u64) -> bool {
+    if !agent_root_ok(root) {
+        return false
+    }
+    let touched: u64 = at_ns
+    for i in 0u64..list.len() {
+        if list[i].root == root {
+            if !worked {
+                return false
+            }
+            touched = std.num.max(touched, list[i].touched_ns)
+            let _ = list.try_remove(i)
+            break
+        }
+    }
+    // Newest first; hooks can arrive out of order.
+    let at: u64 = 0u64
+    while at < list.len() && list[at].touched_ns > touched {
+        at += 1u64
+    }
+    // `at` is within the list, so this cannot fail.
+    let _ = (try list.insert(at, AgentRepo { root: root.clone(), touched_ns: touched })).ok()
+    if list.len() > AGENT_REPOS_MAX {
+        let _ = (try list.pop()).ok()
+    }
+    true
+}
+
+/// Records an event's roots; call it before [[agent_apply]] takes the event. Only the session that
+/// owns the pane, or is about to, adds any. True when the list changed.
+priv fn agent_repos_note(mut p: AgentPane, owner: str, end: bool, at_ns: u64, roots: [AgentRoot]) -> bool {
+    if end || !(p.owner == owner || (p.owner.is_empty() && at_ns >= p.at_ns)) {
+        return false
+    }
+    let changed: bool = false
+    for i in 0u64..roots.len {
+        if agent_repos_add(mut p.repos, roots[i].root, roots[i].worked, at_ns) {
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Appends the roots that fit to an agent event's body and returns the frame's kind. The state
+/// always goes: roots that do not fit are left out, the first named before the last.
+priv fn agent_repos_put(mut body: std.bytes.Bytes, roots: [AgentRoot]) -> u8 {
+    // The frame's version and kind, and the count byte.
+    let room: u64 = VS_MAX_AGENT_REPOS.saturating_sub(body.len() + 4u64)
+    let from: u64 = roots.len
+    let count: u64 = 0u64
+    while from > 0u64 && count < AGENT_REPOS_MAX {
+        if agent_root_ok(roots[from - 1u64].root) {
+            let need: u64 = roots[from - 1u64].root.len() + 5u64
+            if need > room {
+                break
+            }
+            room -= need
+            count += 1u64
+        }
+        from -= 1u64
+    }
+    if count == 0u64 {
+        return VS_AGENT
+    }
+    body.push_byte((count & 0xFFu64).to_u8())
+    for i in from..roots.len {
+        if agent_root_ok(roots[i].root) {
+            body.push_byte(if roots[i].worked { 1u8 } else { 0u8 })
+            vs_put_str(mut body, roots[i].root)
+        }
+    }
+    VS_AGENT_REPOS
+}
+
+priv fn agent_repos_take(body: [u8], mut r: VsReader) -> Vec<AgentRoot> fails { VsBad } {
+    let count: u64 = vs_take_uint(body, mut r, 1u64)?
+    if count == 0u64 || count > AGENT_REPOS_MAX {
+        fail VsBad { why: "bad root count" }
+    }
+    let out: Vec<AgentRoot> = Vec.new<AgentRoot>()
+    for _ in 0u64..count {
+        let worked: u64 = vs_take_uint(body, mut r, 1u64)?
+        if worked > 1u64 {
+            fail VsBad { why: "unknown flag" }
+        }
+        // Length and NUL are checked here.
+        let root: str = vs_take_str(body, mut r, AGENT_MAX_ROOT)?
+        if !root.starts_with("/") {
+            fail VsBad { why: "root not absolute" }
+        }
+        out.push(AgentRoot { root, worked: worked == 1u64 })
+    }
+    out
+}

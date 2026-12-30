@@ -47,6 +47,14 @@ priv fn code_push_visible(mut out: str, c: u32, col: u64) -> u64 {
 /// Makes `raw` (valid UTF-8) safe to show, cut at `CODE_ROW_CHARS` columns. `spans` cover `raw`
 /// without gaps; their copies over the safe text are appended to `out_spans`.
 priv fn code_safe(raw: str, spans: [syntax.Span], mut out_spans: Vec<syntax.Span>) -> str {
+    let tabs: Vec<CodeTab> = []
+    code_safe_row(raw, spans, mut out_spans, mut tabs)
+}
+
+/// `code_safe`, noting in `tabs` where a tab became spaces, so a copy can give the tab back.
+priv fn code_safe_row(
+    raw: str, spans: [syntax.Span], mut out_spans: Vec<syntax.Span>, mut tabs: Vec<CodeTab>,
+) -> str {
     let out: str = ""
     let col: u64 = 0u64
     let i: u64 = 0u64
@@ -67,6 +75,7 @@ priv fn code_safe(raw: str, spans: [syntax.Span], mut out_spans: Vec<syntax.Span
             cut = true
             break
         }
+        if d.c == 9u32 { tabs.push(CodeTab { at: mark.to_u32(), wide: wide.to_u32() }) }
         col += wide
         i += d.len
     }

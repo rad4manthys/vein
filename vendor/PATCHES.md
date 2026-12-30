@@ -80,6 +80,11 @@ toolchain (`package.lock`). `../vein` is derived from `apps/bterm` of the same t
   fish gets `fish_handle_reflow 1` unless already set, so it repaints under an inherited
   `KONSOLE_VERSION` too.
 
+## Selected cells (`vt/`)
+
+- `screen/select.blood`: `Screen.selection_cells` (new) gives a selection's cells with its word or
+  line expansion applied; the Code view copies file text from the diff pane with it.
+
 ## Font weight (`ui/linux/`)
 
 - `linux/fc_linux.h`: face specs `family[:italic|:bold|:bold-italic]:weight=N` (N the Fontconfig

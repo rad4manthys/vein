@@ -47,6 +47,9 @@ priv struct AgentPane {
     priv news_printed: bool = false,
     /// When printed output last raised a notification; 0 before the first. Nothing clears it.
     priv printed_note_ns: u64 = 0u64,
+    /// Repositories the pane's sessions worked in, last worked in first; kept as long as the pane
+    /// (`agent_repos.blood`).
+    priv repos: Vec<AgentRepo> = [],
 }
 
 /// Printed output raises at most one notification in this long, per pane.

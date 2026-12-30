@@ -1,0 +1,584 @@
+/// The repositories one Code view lists: which, in what order, how often each is read again, and
+/// the one list of files made from them. No I/O.
+namespace vein
+
+/// The longest wait between reads of a repository other than the selected one.
+priv const CODE_OTHERS_MAX_NS: u64 = 300_000_000_000u64
+priv const CODE_FOUND_TITLE: str = "Found below this folder"
+/// `selected` once the selected file's repository has no file left to stand on: it never goes on into
+/// another by itself, so nothing is selected until the user chooses.
+priv const CODE_NO_FILE: u64 = std.u64.MAX
+
+/// Why a repository is listed: it is the pane's, the pane's agent worked in it, or the search found it.
+@derive(Copy, Eq, Show)
+priv enum CodeSource { Pane, Agent, Found }
+
+priv struct CodeRepo {
+    /// What is read: the pane's directory for its own, else a root named by an event or found below.
+    dir: str,
+    source: CodeSource,
+    /// The search brought it in since Code was opened: it is listed after the known ones, and stays
+    /// there when an agent then names it.
+    found: bool = false,
+    touched_ns: u64 = 0u64,
+    /// Where Git found it, and which folder that is; empty until read.
+    root: str = "",
+    id: Option<std.sys.FileId> = .None,
+    phase: CodePhase = CodePhase.Reading,
+    branch: str = "",
+    files: Vec<CodeFile> = [],
+    more: u64 = 0u64,
+    note: str = "",
+    /// The folder name in its heading, with parents when two are alike.
+    name: str = "",
+    /// The same worktree is listed before it.
+    shadowed: bool = false,
+    want: bool = true,
+    pace: CodePace = CodePace { at_ns: 0u64, took_ns: 0u64, quiet: 0u64 },
+}
+
+/// The selected file, as it stays the same while the list is made again.
+priv struct CodeAt {
+    dir: str,
+    /// The repository it was in: the pane's entry can come to stand for another.
+    root: str,
+    path: str,
+    kind: CodeKind,
+    /// Which one of its repository's files it was.
+    nth: u64,
+    /// Where its repository is among those listed.
+    entry: u64,
+}
+
+// ---- which and in what order ----
+
+/// The list as it is when Code opens: the pane agent's repositories, last worked in first, and the
+/// pane's own.
+priv fn code_opening(known: [AgentRepo], cwd: str) -> Vec<CodeRepo> {
+    let out: Vec<CodeRepo> = []
+    let own: bool = false
+    for i in 0u64..known.len {
+        let mine: bool = known[i].root == cwd
+        own = own || mine
+        out.push(CodeRepo {
+            dir: known[i].root.clone(),
+            source: if mine { CodeSource.Pane } else { CodeSource.Agent },
+            touched_ns: known[i].touched_ns,
+        })
+    }
+    if !own {
+        out.push(CodeRepo { dir: cwd.clone(), source: .Pane })
+    }
+    out
+}
+
+priv fn code_repo_index(repos: [CodeRepo], dir: str) -> Option<u64> {
+    for i in 0u64..repos.len {
+        if repos[i].dir == dir { return .Some(i) }
+    }
+    .None
+}
+
+/// Brings the view up to date with the pane it shows. Another pane or directory starts a new list;
+/// opening Code again sorts it again; while it is open the order stays and new ones go to the end.
+/// True when what is shown changed.
+priv fn code_follow(
+    mut c: CodeView, of: Option<PaneId>, cwd: str, known: [AgentRepo], rows: u64,
+) -> bool {
+    if cwd != c.cwd || of != c.of {
+        c.cwd = cwd.clone()
+        c.of = of
+        c.seq += 1u64
+        c.busy = false
+        c.repos = code_opening(known, cwd)
+        c.files.clear()
+        c.owner.clear()
+        c.items.clear()
+        c.diff.clear()
+        c.at_dir = ""
+        c.selected = 0u64
+        c.left = .None
+        c.list_top = 0u64
+        c.version += 1u64
+        c.want_scan = true
+        c.want_diff = false
+        c.drawn_path = ""
+        c.ask = .None
+        c.searched = false
+        c.reopen = false
+        return true
+    }
+    if c.reopen {
+        c.reopen = false
+        c.searched = false
+        if c.selected == CODE_NO_FILE {
+            c.selected = 0u64
+            c.left = .None
+        }
+        let was: Option<CodeAt> = code_at(c)
+        let next: Vec<CodeRepo> = code_opening(known, cwd)
+        let old: Vec<CodeRepo> = []
+        while c.repos.try_remove(0u64) is .Some(repo) {
+            old.push(move repo)
+        }
+        for i in 0u64..next.len() {
+            if code_repo_index(old.view_of(), next[i].dir) is .Some(k) {
+                let source: CodeSource = next[i].source
+                let touched: u64 = next[i].touched_ns
+                if old.try_remove(k) is .Some(had) {
+                    next[i] = move had
+                    next[i].found = false
+                    next[i].source = source
+                    next[i].touched_ns = touched
+                }
+            }
+        }
+        while old.try_remove(0u64) is .Some(repo) {
+            if repo.source is .Found { next.push(move repo) }
+        }
+        c.repos = move next
+        for i in 0u64..c.repos.len() {
+            c.repos[i].want = true
+        }
+        code_relist(mut c, move was, rows)
+        return true
+    }
+    // While open nothing listed changes place: a new repository goes to the end.
+    let remade: bool = false
+    for i in 0u64..known.len {
+        if code_repo_index(c.repos.view_of(), known[i].root) is .Some(k) {
+            if c.repos[k].source is .Found {
+                c.repos[k].source = .Agent
+                remade = true
+            } else if c.repos[k].touched_ns == known[i].touched_ns {
+                continue
+            }
+            c.repos[k].touched_ns = known[i].touched_ns
+            code_touch(mut c, k)
+        } else {
+            c.repos.push(CodeRepo { dir: known[i].root.clone(), source: .Agent, touched_ns: known[i].touched_ns })
+        }
+    }
+    // The agent's list is bounded: what fell off it leaves, though not from under an editor.
+    let gone: Vec<u64> = []
+    if c.editor is .None {
+        for k in 0u64..c.repos.len() {
+            if c.repos[k].source is .Agent && !code_named(known, c.repos[k].dir) { gone.push(k) }
+        }
+    }
+    if !remade && gone.is_empty() { return false }
+    let was: Option<CodeAt> = code_at(c)
+    let left: u64 = gone.len()
+    while left > 0u64 {
+        left -= 1u64
+        let _ = c.repos.try_remove(gone[left])
+        if gone[left] < c.left_at { c.left_at -= 1u64 }
+    }
+    code_relist(mut c, move was, rows)
+    true
+}
+
+priv fn code_named(known: [AgentRepo], dir: str) -> bool {
+    for i in 0u64..known.len {
+        if known[i].root == dir { return true }
+    }
+    false
+}
+
+/// An agent worked in repository `k`: read it again, or the one that stands for it.
+priv fn code_touch(mut c: CodeView, k: u64) {
+    let id: Option<std.sys.FileId> = c.repos[k].id
+    for i in 0u64..c.repos.len() {
+        if i == k || (c.repos[k].shadowed && c.repos[i].id == id) {
+            c.repos[i].want = true
+            c.repos[i].pace.quiet = 0u64
+        }
+    }
+}
+
+/// Adds what the search below the folder found.
+priv fn code_add_found(mut c: CodeView, dirs: [str]) {
+    for i in 0u64..dirs.len {
+        if code_repo_index(c.repos.view_of(), dirs[i]) is .None {
+            c.repos.push(CodeRepo { dir: dirs[i].clone(), source: .Found, found: true })
+        }
+    }
+}
+
+// ---- the one list ----
+
+/// A repository that has something to show: changes, or what could not be read of it.
+priv fn code_listed(r: CodeRepo) -> bool {
+    !r.shadowed
+        && (r.files.len() > 0u64 || r.more > 0u64 || !r.note.is_empty() || r.phase is .Failed(_))
+}
+
+/// Whether `r` is the repository of the pane's own directory.
+priv fn code_is_own(repos: [CodeRepo], r: CodeRepo) -> bool {
+    if r.source is .Pane { return true }
+    for i in 0u64..repos.len {
+        if repos[i].source is .Pane && repos[i].id is .Some(_) && repos[i].id == r.id { return true }
+    }
+    false
+}
+
+/// Whether nothing but the search knows repository `r`, under this name or another.
+priv fn code_only_found(repos: [CodeRepo], r: CodeRepo) -> bool {
+    if !(r.source is .Found) { return false }
+    for i in 0u64..repos.len {
+        if !(repos[i].source is .Found) && repos[i].id is .Some(_) && repos[i].id == r.id { return false }
+    }
+    true
+}
+
+/// The line above what the search found. It never stands above a repository that is known some
+/// other way: it is then left blank, so that no line moves.
+priv fn code_found_title(repos: [CodeRepo], from: u64) -> str {
+    for i in from..repos.len {
+        if code_listed(repos[i]) && !code_only_found(repos, repos[i]) { return "" }
+    }
+    CODE_FOUND_TITLE
+}
+
+/// Whether the list names its repositories. With only the pane's own there is nothing to tell apart.
+priv fn code_headed(repos: [CodeRepo]) -> bool {
+    let n: u64 = 0u64
+    let other: bool = false
+    for i in 0u64..repos.len {
+        if code_listed(repos[i]) {
+            n += 1u64
+            other = other || !code_is_own(repos, repos[i])
+        }
+    }
+    n > 1u64 || other
+}
+
+/// The repository the file at `file` is in.
+priv fn code_repo_of(c: CodeView, file: u64) -> Option<u64> {
+    if file >= c.owner.len() { return .None }
+    let at: u64 = c.owner[file]
+    if at < c.repos.len() { .Some(at) } else { .None }
+}
+
+priv fn code_at(c: CodeView) -> Option<CodeAt> {
+    if c.selected >= c.files.len() || c.selected >= c.owner.len() { return .None }
+    let nth: u64 = 0u64
+    while nth < c.selected && c.owner[c.selected - nth - 1u64] == c.owner[c.selected] {
+        nth += 1u64
+    }
+    let .Some(r) = code_repo_of(c, c.selected) else { return .None }
+    .Some(CodeAt {
+        dir: c.at_dir.clone(), root: c.repos[r].root.clone(), path: c.files[c.selected].path.clone(),
+        kind: c.files[c.selected].kind, nth, entry: r,
+    })
+}
+
+/// The entry for this file of the repository at `root`, as [[code_find_file]] picks it.
+priv fn code_find_in(c: CodeView, root: str, path: str, kind: CodeKind) -> Option<u64> {
+    let other: Option<u64> = .None
+    for i in 0u64..c.files.len() {
+        if c.files[i].path != path { continue }
+        let .Some(r) = code_repo_of(c, i) else { continue }
+        if c.repos[r].root != root { continue }
+        if c.files[i].kind == kind { return .Some(i) }
+        other = .Some(i)
+    }
+    other
+}
+
+/// Each listed repository's folder name; where two are alike, with as many parents as tell them
+/// apart.
+priv fn code_heading_names(roots: [str]) -> Vec<str> {
+    let parts: Vec<Vec<str>> = []
+    for i in 0u64..roots.len {
+        let own: Vec<str> = []
+        for part in roots[i].split("/") {
+            if !part.is_empty() { own.push(part.clone()) }
+        }
+        parts.push(move own)
+    }
+    let depth: Vec<u64> = Vec.filled<u64>(roots.len, 1u64)
+    let names: Vec<str> = []
+    loop {
+        names.clear()
+        for i in 0u64..parts.len() {
+            let n: u64 = parts[i].len()
+            let name: str = ""
+            for k in n.saturating_sub(depth[i])..n {
+                if !name.is_empty() { name.push("/") }
+                name.push(parts[i][k])
+            }
+            names.push(if name.is_empty() { "/" } else { name })
+        }
+        let grew: bool = false
+        for i in 0u64..names.len() {
+            if depth[i] >= parts[i].len() { continue }
+            for k in 0u64..names.len() {
+                if k != i && names[k] == names[i] && roots[k] != roots[i] {
+                    depth[i] += 1u64
+                    grew = true
+                    break
+                }
+            }
+        }
+        if !grew { return names }
+    }
+}
+
+/// Which repositories stand for a worktree already listed. One that stops doing so is read again.
+priv fn code_shadows(mut repos: Vec<CodeRepo>) {
+    let seen: Vec<std.sys.FileId> = []
+    for i in 0u64..repos.len() {
+        let twice: bool = match repos[i].id {
+            .Some(id) => {
+                let had: bool = seen.contains(id)
+                if !had { seen.push(id) }
+                had
+            }
+            .None => false,
+        }
+        if twice {
+            repos[i].files.clear()
+        } else if repos[i].shadowed {
+            repos[i].want = true
+        }
+        repos[i].shadowed = twice
+    }
+}
+
+/// Makes `files` and the list's lines from the repositories, and keeps the selected file selected:
+/// `was` is where it was. A file that is gone leaves the selection at the same place in its
+/// repository while that has files.
+priv fn code_relist(mut c: CodeView, move was: Option<CodeAt>, rows: u64) {
+    code_shadows(mut c.repos)
+    let roots: Vec<str> = []
+    for i in 0u64..c.repos.len() {
+        if code_listed(c.repos[i]) {
+            roots.push(if c.repos[i].root.is_empty() { c.repos[i].dir.clone() } else { c.repos[i].root.clone() })
+        }
+    }
+    let names: Vec<str> = code_heading_names(roots.view_of())
+    let headed: bool = code_headed(c.repos.view_of())
+    let listed: u64 = 0u64
+    let found: bool = false
+    c.files.clear()
+    c.owner.clear()
+    c.items.clear()
+    for r in 0u64..c.repos.len() {
+        if !code_listed(c.repos[r]) { continue }
+        c.repos[r].name = names[listed].clone()
+        listed += 1u64
+        if c.repos[r].found && !found {
+            c.items.push(CodeItem { title: code_found_title(c.repos.view_of(), r), file: 0u64, is_file: false })
+            found = true
+        }
+        if headed {
+            c.items.push(CodeItem { title: c.repos[r].name.clone(), file: 0u64, is_file: false, repo: r, head: true })
+        }
+        if c.repos[r].phase is .Failed(why) {
+            c.items.push(CodeItem { title: why.clone(), file: 0u64, is_file: false, repo: r, bad: true })
+            continue
+        }
+        let base: u64 = c.files.len()
+        for f in 0u64..c.repos[r].files.len() {
+            c.files.push(code_copy_file(c.repos[r].files[f]))
+            c.owner.push(r)
+        }
+        let items: Vec<CodeItem> = code_items(c.repos[r].files.view_of(), c.repos[r].more)
+        for i in 0u64..items.len() {
+            c.items.push(CodeItem {
+                title: items[i].title.clone(),
+                file: if items[i].is_file { base + items[i].file } else { 0u64 },
+                is_file: items[i].is_file,
+                repo: r,
+            })
+        }
+        if !c.repos[r].note.is_empty() {
+            c.items.push(CodeItem { title: c.repos[r].note.clone(), file: 0u64, is_file: false, repo: r })
+        }
+    }
+    code_reselect(mut c, move was)
+    code_reveal(mut c, rows)
+}
+
+/// The entry that now stands for the repository the selected file was in: its own, or another of the
+/// same root. None when that repository is gone, cannot be read, or its entry stands for another.
+priv fn code_entry_of(repos: [CodeRepo], w: CodeAt) -> Option<u64> {
+    let other: Option<u64> = .None
+    for i in 0u64..repos.len {
+        if repos[i].shadowed || repos[i].root != w.root || !(repos[i].phase is .Ready) { continue }
+        if repos[i].dir == w.dir { return .Some(i) }
+        other = .Some(i)
+    }
+    other
+}
+
+/// Whether what is listed is the repository at `root` and no other.
+priv fn code_only_listed(c: CodeView, root: str) -> bool {
+    !c.files.is_empty() && !c.repos.any(|r: CodeRepo| -> bool { code_listed(r) && r.root != root })
+}
+
+priv fn code_reselect(mut c: CodeView, move was: Option<CodeAt>) {
+    let at: u64 = if c.selected == CODE_NO_FILE { CODE_NO_FILE } else { 0u64 }
+    let same: bool = false
+    if move was is .Some(w) {
+        match code_entry_of(c.repos.view_of(), w) {
+            .Some(r) if c.repos[r].files.len() > 0u64 => {
+                let first: u64 = 0u64
+                for i in 0u64..c.owner.len() {
+                    if c.owner[i] == r {
+                        first = i
+                        break
+                    }
+                }
+                let k: u64 = code_find_file(c.repos[r].files.view_of(), w.path, w.kind)
+                    ?? std.num.min(w.nth, c.repos[r].files.len() - 1u64)
+                at = first + k
+                same = c.files[at].path == w.path && c.files[at].kind == w.kind
+            }
+            // Clean, gone or unreadable: no file of another takes its place under the cursor.
+            _ => {
+                at = CODE_NO_FILE
+                c.left_at = w.entry
+                c.left = .Some(move w)
+            }
+        }
+    }
+    // It is back, and there is no other to choose: as with a single repository.
+    if at == CODE_NO_FILE && c.left is .Some(w) && code_only_listed(c, w.root) {
+        at = 0u64
+        c.left = .None
+    }
+    c.selected = at
+    c.at_dir = match code_repo_of(c, at) {
+        .Some(r) => c.repos[r].dir.clone(),
+        .None => "",
+    }
+    if !same {
+        // What the pane shows is another file's.
+        if !c.diff.is_empty() {
+            c.diff.clear()
+            c.version += 1u64
+        }
+        c.drawn_path = ""
+        c.change_at = .None
+        c.ask = .None
+    }
+}
+
+/// Where a key that moves goes while nothing is selected, `dir` down or up from where the selection
+/// was: the file there, or with `whole` the first file of the repository there.
+priv fn code_from_none(c: CodeView, dir: i64, whole: bool) -> Option<u64> {
+    // The files listed before that place.
+    let gap: u64 = 0u64
+    while gap < c.owner.len() && c.owner[gap] < c.left_at { gap += 1u64 }
+    if dir > 0i64 {
+        return if gap < c.files.len() { .Some(gap) } else { .None }
+    }
+    if gap == 0u64 { return .None }
+    let at: u64 = gap - 1u64
+    if whole {
+        while at > 0u64 && c.owner[at - 1u64] == c.owner[at] { at -= 1u64 }
+    }
+    .Some(at)
+}
+
+// ---- the view's state ----
+
+/// What the view as a whole has to show.
+priv fn code_phase(c: CodeView) -> CodePhase {
+    if c.files.len() > 0u64 { return .Ready }
+    let reading: bool = c.repos.is_empty()
+    let ready: bool = false
+    for i in 0u64..c.repos.len() {
+        if c.repos[i].shadowed { continue }
+        if c.repos[i].phase is .Failed(why) { return .Failed(why.clone()) }
+        if c.repos[i].phase is .Ready { ready = true }
+        if c.repos[i].phase is .Reading { reading = true }
+    }
+    if ready { .Ready } else if reading { .Reading } else { .NoRepository }
+}
+
+/// Whether the folders below the pane's are to be searched, once each time Code is opened: all
+/// there is has been read, and nothing the pane or its agent is known to have has anything to show.
+priv fn code_search_due(c: CodeView) -> bool {
+    !c.searched && c.editor is .None && c.repos.len() > 0u64
+        && !c.repos.any(|r: CodeRepo| -> bool {
+            !r.shadowed && (r.phase is .Reading || (!(r.source is .Found) && code_listed(r)))
+        })
+}
+
+/// Whether there is something to do that waits for no timer.
+priv fn code_pending(c: CodeView) -> bool {
+    !c.busy && (!c.acts.is_empty() || c.ask is .Some(_) || c.want_scan
+        || (c.want_diff && c.selected < c.files.len())
+        || c.repos.any(|r: CodeRepo| -> bool { r.want && !r.shadowed })
+        || code_search_due(c))
+}
+
+// ---- how often ----
+
+/// The repository whose changes are being looked at; the pane's own while there is none.
+priv fn code_watched(c: CodeView) -> Option<u64> {
+    if code_repo_of(c, c.selected) is .Some(r) { return .Some(r) }
+    for i in 0u64..c.repos.len() {
+        if !(c.repos[i].source is .Pane) { continue }
+        if !c.repos[i].shadowed { return .Some(i) }
+        // Another entry stands for the same worktree.
+        for k in 0u64..i {
+            if c.repos[k].id == c.repos[i].id { return .Some(k) }
+        }
+    }
+    .None
+}
+
+/// Whether repository `r` is read again on a timer: not one that went away, unless it is the pane's.
+priv fn code_paced(r: CodeRepo) -> bool {
+    !r.shadowed && r.pace.at_ns != 0u64
+        && (r.source is .Pane || !(r.phase is .NoRepository))
+}
+
+/// When repository `i` is due, 0 for never. Alone it keeps the pace of [[code_next_scan_ns]]. With
+/// others the watched one may take half of the idle budget and the rest share the other half in
+/// equal parts, so a costly one is read rarely without slowing the others. An unwatched one waits
+/// its whole share from the start: an agent's event reads it sooner.
+priv fn code_due_ns(c: CodeView, i: u64) -> u64 {
+    if i >= c.repos.len() || !code_paced(c.repos[i]) { return 0u64 }
+    let watched: Option<u64> = code_watched(c)
+    let others: u64 = 0u64
+    for k in 0u64..c.repos.len() {
+        if watched != .Some(k) && code_paced(c.repos[k]) { others += 1u64 }
+    }
+    if watched == .Some(i) {
+        code_next_scan_ns(c.repos[i].pace, if others == 0u64 { 1000u64 } else { 2000u64 })
+    } else {
+        let p: CodePace = c.repos[i].pace
+        code_next_scan_ns(CodePace { at_ns: p.at_ns, took_ns: p.took_ns, quiet: CODE_QUIET_MAX }, 2000u64 * others, CODE_OTHERS_MAX_NS)
+    }
+}
+
+/// The repository to read now: the watched one first, then those asked for, in the list's order,
+/// then the one that has waited longest.
+priv fn code_next_repo(c: CodeView, focused: bool, now_ns: u64) -> Option<u64> {
+    if code_watched(c) is .Some(w) && !c.repos[w].shadowed {
+        let due: u64 = code_due_ns(c, w)
+        // Before the first file is selected the list's order says which comes first.
+        if (c.repos[w].want && c.files.len() > 0u64) || (focused && due != 0u64 && now_ns >= due) {
+            return .Some(w)
+        }
+    }
+    for i in 0u64..c.repos.len() {
+        if c.repos[i].want && !c.repos[i].shadowed { return .Some(i) }
+    }
+    if !focused { return .None }
+    let pick: Option<u64> = .None
+    let oldest: u64 = std.u64.MAX
+    for i in 0u64..c.repos.len() {
+        let due: u64 = code_due_ns(c, i)
+        if due != 0u64 && now_ns >= due && c.repos[i].pace.at_ns < oldest {
+            oldest = c.repos[i].pace.at_ns
+            pick = .Some(i)
+        }
+    }
+    pick
+}

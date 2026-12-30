@@ -1,0 +1,93 @@
+/// Which folders are repositories, against what `git` itself says.
+namespace vein
+
+// `r` is a repository with a folder for each thing that only looks like one; `wt` is its worktree,
+// `home` has an empty `.git` and no repository above it. What `git` answers is written to `tops`.
+priv const GDT_TREE: str = r#"
+r() { git init -q -b main "$1"; (cd "$1"; echo a > f; git add f; git commit -qm 1); }
+r lib; r r; cd r
+git -c protocol.file.allow=always submodule add -q ../lib sub; git commit -qm sub
+git worktree add -q ../wt
+mkdir -p empty/.git badfile notfile inside
+r nohead; mv nohead/.git/HEAD nohead/.git/was
+r noobjects; mv noobjects/.git/objects noobjects/.git/was
+r norefs; mv norefs/.git/refs norefs/.git/was
+r badhead; echo garbage > badhead/.git/HEAD
+r detached; git -C detached checkout -q --detach
+r moved; mv moved/.git ../moved.git; ln -s ../../moved.git moved/.git
+r apart; mv apart/.git ../apart.git; echo "gitdir: ../../apart.git" > apart/.git
+echo 'gitdir: /nowhere' > badfile/.git
+echo hello > notfile/.git
+cd ..; mkdir -p home/.git home/x
+for d in r r/inside r/empty r/nohead r/noobjects r/norefs r/badhead r/badfile r/notfile r/detached \
+         r/moved r/apart r/sub wt home home/x; do
+    top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || top=none
+    echo "$d ${top##*/}" >> tops
+done
+"#
+
+test "a .git counts when Git would count it, for the view and for the hook" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-git")?
+        let made: str = tmp.path()
+        defer tmp.close()?
+        let dir: str = std.sys.Fs.resolve(made)?
+        assert codet_sh(dir, GDT_TREE)
+        let git_says: str = std.sys.Fs.read_text("${dir}/tops")?
+        // The folder, the root's name, and what `git` says where it differs: it gives up there.
+        for (case, want, git) in [
+            ("r", "r", "r"), ("r/inside", "r", "r"), ("r/empty", "r", "r"), ("r/nohead", "r", "r"),
+            ("r/noobjects", "r", "r"), ("r/norefs", "r", "r"), ("r/badhead", "r", "r"),
+            ("r/badfile", "r", "none"), ("r/notfile", "r", "none"), ("r/detached", "detached", "detached"),
+            ("r/moved", "moved", "moved"), ("r/apart", "apart", "apart"), ("r/sub", "sub", "sub"),
+            ("wt", "wt", "wt"), ("home", "none", "none"), ("home/x", "none", "none"),
+        ] {
+            assert git_says.contains("${case} ${git}\n")
+            let at: str = "${dir}/${case}"
+            let found: str = try { code_discover(at)?.root } catch {
+                git.Error.NotARepo => "none",
+                std.sys.IoError { path, .. } => "cannot read ${path}",
+                other => code_git_words(other),
+            }
+            let hook: str = agent_repo_root("${at}/new") ?? "none"
+            let beside: str = agent_repo_root_beside("${at}/new", mut std.Map.new()) ?? "none"
+            let want_path: str = if want == "none" { "none" } else if want == case || case.starts_with("${want}/") {
+                "${dir}/${want}"
+            } else {
+                "${dir}/${case}"
+            }
+            if found != want_path || hook != want_path || beside != want_path { dbg("${case}: ${found} ${hook} ${beside}") }
+            assert found == want_path && hook == want_path && beside == want_path
+        }
+    }
+}
+
+test "a repository that lost its HEAD takes no action, and a folder with a bare .git is only a folder" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-git")?
+        let made: str = tmp.path()
+        defer tmp.close()?
+        let dir: str = std.sys.Fs.resolve(made)?
+        assert codet_sh(dir, "git init -q -b main o; cd o; echo a > f; git add f; git commit -qm 1; mkdir -p s/.git s/deep; echo x > s/g; echo y > s/deep/h; echo '*.no' > s/.gitignore; echo z > s/i.no; git init -q -b main in; cd in; echo a > f; git add f; git commit -qm 1; echo b >> f")
+        let outer: CodeSnapshot = codet_scan("${dir}/o")
+        let listed: str = std.text.join(outer.files.map(|f: CodeFile| -> str { f.path.clone() }), " ")
+        assert listed == "in/ s/.gitignore s/deep/h s/g" && !outer.files[1u64].odd
+        assert codet_sh("${dir}/o", "test \"$$(git status --porcelain -uall | cut -c4- | tr '\\n' ' ')\" = 'in/ s/.gitignore s/deep/h s/g '")
+
+        let inner: str = "${dir}/o/in"
+        assert code_repo_at(inner) is .Ok(_)
+        let shown: CodeFile = codet_scan(inner).files[0u64]
+        assert code_diff(inner, shown) is .Ok(_) && code_is_root(inner, inner)
+        assert codet_sh(inner, "mv .git/HEAD .git/was")
+        assert code_repo_at(inner) is .Err(why) && why == CODE_GONE
+        // Nor is the diff, or a key of the pane's own entry, taken to the repository around it.
+        assert code_diff(inner, shown) is .Err(.NoRepository) && !code_is_root(inner, inner)
+        assert code_scan(inner) is .Ok(snap) && snap.root == "${dir}/o"
+        // As a submodule, such a folder is a problem to show, not an unchanged one.
+        assert code_read_submodule("${dir}/o", "in").problem.ends_with("is not a repository")
+        assert code_read_submodule("${dir}/o", "s/deep").problem.is_empty()
+
+        assert codet_sh("${dir}/o", "printf junk > .git/index")
+        assert code_scan("${dir}/o") is .Err(.Failed(said)) && said == "the index cannot be read"
+    }
+}

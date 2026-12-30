@@ -17,7 +17,19 @@ priv fn cvt_scan(seq: u64, paths: [str], diff_path: str) -> CodeReply {
         kind: CodeKind.Modified,
         diff: .Some(.Ok(code_note_diff(diff_path, "d"))),
         took_ns: 100_000_000u64,
+        dir: "/r",
     }
+}
+
+test "a repository with a folder that could not be read never says nothing changed" {
+    let c: CodeView = CodeView {}
+    let _ = code_follow(mut c, .None, "/r", [], 20u64)
+    let _ = code_apply(mut c, CodeReply {
+        seq: c.seq, win_id: 1u64, path: "", kind: CodeKind.Modified, diff: .None, took_ns: 1u64, dir: "/r", id: .None,
+        scan: .Some(.Ok(CodeSnapshot { root: "/r", branch: "main", files: [], more: 0u64, took_ns: 1u64, note: "1 folder could not be read" })),
+    }, 20u64, 1u64)
+    assert c.items.len() == 1u64 && c.items[0u64].title == "1 folder could not be read"
+    assert code_empty_text(c).0 == "No changes in what could be read"
 }
 
 test "layout hides the list in a narrow window" {
@@ -97,7 +109,7 @@ test "rescans keep the selected file, stale replies are dropped, hidden or unfoc
     assert first is .Some(_)
     assert code_next_job(mut c, 1u64, "/r", true, 0u64) is .None
     assert code_apply(mut c, cvt_scan(c.seq, ["a", "b"], "a"), 10u64, 1u64)
-    assert c.phase is .Ready && c.diff.len() == 1u64 && code_next_scan_ns(c.pace) == second
+    assert code_phase(c) is .Ready && c.diff.len() == 1u64 && code_next_scan_ns(c.repos[0u64].pace) == second
     assert code_deadline_ns(c, true) == .Some(second) && code_deadline_ns(c, false) == .None
     assert code_next_job(mut c, 1u64, "/r", true, 1u64) is .None
     assert code_next_job(mut c, 1u64, "/r", false, second) is .None
@@ -105,7 +117,7 @@ test "rescans keep the selected file, stale replies are dropped, hidden or unfoc
     assert code_select(mut c, 1u64, 10u64)
     assert c.diff.len() == 0u64
     // The diff of the file left behind arrives late.
-    let late = CodeReply { seq: c.seq, win_id: 1u64, scan: .None, path: "a", kind: CodeKind.Modified, diff: .Some(.Ok(code_note_diff("a", "d"))), took_ns: 0u64 }
+    let late = CodeReply { seq: c.seq, win_id: 1u64, scan: .None, path: "a", kind: CodeKind.Modified, diff: .Some(.Ok(code_note_diff("a", "d"))), took_ns: 0u64, dir: "/r" }
     assert !code_apply(mut c, move late, 10u64, 0u64)
     assert c.diff.len() == 0u64 && c.want_diff
 
@@ -117,11 +129,11 @@ test "rescans keep the selected file, stale replies are dropped, hidden or unfoc
     assert c.version == version
 
     let moved = code_next_job(mut c, 1u64, "/other", true, second)
-    assert moved is .Some(_) && c.phase is .Reading && c.files.len() == 0u64
+    assert moved is .Some(_) && code_phase(c) is .Reading && c.files.len() == 0u64
     assert !code_apply(mut c, cvt_scan(c.seq - 1u64, ["a"], "a"), 10u64, 0u64)
-    let none = CodeReply { seq: c.seq, win_id: 1u64, scan: .Some(.Err(CodeError.NoRepository)), path: "", kind: CodeKind.Modified, diff: .None, took_ns: 0u64 }
+    let none = CodeReply { seq: c.seq, win_id: 1u64, scan: .Some(.Err(CodeError.NoRepository)), path: "", kind: CodeKind.Modified, diff: .None, took_ns: 0u64, dir: "/other" }
     assert code_apply(mut c, move none, 10u64, 0u64)
-    assert c.phase is .NoRepository
+    assert code_phase(c) is .NoRepository
 }
 
 test "the line at the top is found again in a changed diff" {
@@ -178,20 +190,20 @@ test "the wait grows with the cost and with quiet scans, up to a ceiling that fo
     let _ = code_next_job(mut c, 1u64, "/r", true, 0u64)
     for quiet in [0u64, 1u64, 2u64] {
         let _ = code_apply(mut c, cvt_scan(c.seq, ["a"], "a"), 10u64, s)
-        assert c.pace.quiet == quiet
+        assert c.repos[0u64].pace.quiet == quiet
     }
     code_stir(mut c)
-    assert c.pace.quiet == 0u64
+    assert c.repos[0u64].pace.quiet == 0u64
     // What happened while a scan ran keeps the wait short after it.
     let _ = code_apply(mut c, cvt_scan(c.seq, ["a"], "a"), 10u64, s)
-    assert c.pace.quiet == 0u64
+    assert c.repos[0u64].pace.quiet == 0u64
 }
 
 test "a lost read frees the view and waits before the next one" {
     let c: CodeView = CodeView {}
     assert code_next_job(mut c, 1u64, "/r", true, 0u64) is .Some(_)
     code_lost(mut c, 7u64)
-    assert !c.busy && code_next_scan_ns(c.pace) == 7u64 + CODE_SCAN_MIN_NS
+    assert !c.busy && code_next_scan_ns(c.repos[0u64].pace) == 7u64 + CODE_SCAN_MIN_NS
     assert code_next_job(mut c, 1u64, "/r", true, 8u64) is .None
     assert code_next_job(mut c, 1u64, "/r", true, 7u64 + CODE_SCAN_MIN_NS) is .Some(_)
 }

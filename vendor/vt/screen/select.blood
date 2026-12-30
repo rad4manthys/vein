@@ -187,6 +187,17 @@ pub fn Screen.selection_line_range(s: Screen, sel: Selection) -> Option<(u64, u6
     .Some(expand_wrapped_rows(mut cache, s.pages, start.abs_row, end_row, total))
 }
 
+/// The cells `sel` covers, its word or line expansion applied: `(top, left, bottom, right)`,
+/// inclusive, in absolute rows. `.None` when it holds no row of `s`.
+pub fn Screen.selection_cells(s: Screen, sel: Selection) -> Option<(u64, u64, u64, u64)> {
+    let cache = cm_cache_new()
+    let (top, left, bottom, right, _) = sl_bounds(s, mut cache, sel)
+    if top >= s.pages.total_rows {
+        return .None
+    }
+    .Some((top, left, bottom, right))
+}
+
 priv fn sl_bounds(s: Screen, mut cache: PageReadCache, sel: Selection) -> (u64, u64, u64, u64, SelectionKind) {
     let total: u64 = s.pages.total_rows
     let kind: SelectionKind = sel.kind

@@ -1,0 +1,145 @@
+/// Whether a `.git` is one, as Git decides it (`is_git_directory`). Blood's `git.discover` stops at
+/// anything of that name, and so did the hook. `std.os` only: the hook has nothing else.
+namespace vein
+
+priv const GIT_POINTER_MAX: u64 = 4_096u64
+priv const GIT_HEAD_MAX: u64 = 256u64
+
+/// The file type bits of what `path` leads to; 0 when it cannot be asked.
+priv fn git_kind(path: str) -> u16 needs { std.os.Libc } {
+    try {
+        std.sys.stat_mode(std.os.stat_bytes(std.bytes.of_str(path).view_of())?) & 0xF000u16
+    } catch {
+        std.os.Errno { .. } => 0u16,
+    }
+}
+
+/// What is read from an open file: its first `max` bytes.
+priv fn git_first(fd: std.os.Fd, max: u64) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let buf: Vec<u8> = Vec.filled<u8>(max, 0u8)
+    let n: u64 = std.os.read(fd, mut buf.items.slice_mut(0u64, max))?
+    std.text.from_utf8_lossy(buf.slice(0u64, n).view_of())
+}
+
+/// The first `max` bytes of the file at `path`. A pipe of that name is not waited on, and nothing
+/// but a file passes what is asked of the text. The hook counts the system calls: there is no
+/// `stat` before the `open`.
+priv fn git_read(path: str, max: u64) -> Option<str> needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0u32)?
+        defer std.os.close_quiet(move fd)
+        .Some(git_first(fd, max)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// `text` without the line endings after it.
+priv fn git_line(text: str) -> str {
+    let end: u64 = text.len()
+    while end > 0u64 && (text.byte(end - 1u64) == '\n' || text.byte(end - 1u64) == '\r') {
+        end -= 1u64
+    }
+    text[0u64..end].clone()
+}
+
+/// A path as written in a file of `dir`.
+priv fn git_from(dir: str, written: str) -> str {
+    if written.starts_with("/") { written.clone() } else { "${dir}/${written}" }
+}
+
+/// `HEAD` names a branch (`ref: refs/...`, or a link to one) or a commit.
+priv fn git_has_head(git_dir: str) -> bool needs { std.os.Libc } {
+    let head: str = "${git_dir}/HEAD"
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    try {
+        let fd: std.os.Fd = std.os.open(head, flags, 0u32)?
+        defer std.os.close_quiet(move fd)
+        git_names_commit(git_first(fd, GIT_HEAD_MAX)?)
+    } catch {
+        std.os.Errno { code } => code == std.os.ELOOP && git_links_ref(git_dir),
+    }
+}
+
+/// `HEAD` as a symbolic link, the old way of writing a branch.
+priv fn git_links_ref(git_dir: str) -> bool needs { std.os.Libc } {
+    try {
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(git_dir)?
+        defer dir.close_quiet()
+        let buf: Vec<u8> = Vec.filled<u8>(GIT_HEAD_MAX, 0u8)
+        let n: u64 = std.os.readlinkat(dir, "HEAD", mut buf.items.slice_mut(0u64, GIT_HEAD_MAX))?
+        std.text.from_utf8_lossy(buf.slice(0u64, n).view_of()).starts_with("refs/")
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// The text of a `HEAD` file: `ref:` and a name under `refs/`, or a commit's hex name.
+priv fn git_names_commit(text: str) -> bool {
+    if text.starts_with("ref:") {
+        let at: u64 = 4u64
+        while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t' || text.byte(at) == '\n' || text.byte(at) == '\r') {
+            at += 1u64
+        }
+        return at + 5u64 <= text.len() && std.bytes.eq(
+            std.bytes.of_str(text).view_of()[at..at + 5u64], std.bytes.of_str("refs/").view_of(),
+        )
+    }
+    if text.len() < 40u64 { return false }
+    for i in 0u64..40u64 {
+        let b: u8 = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+/// A repository's data: `HEAD`, and `objects` and `refs` here or where `commondir` says.
+priv fn git_is_dir(git_dir: str) -> bool needs { std.os.Libc } {
+    if !git_has_head(git_dir) { return false }
+    // A linked worktree's folder has no `objects`: its `commondir` says where they are.
+    let common: str = git_dir.clone()
+    if git_kind("${git_dir}/objects") != 0x4000u16 {
+        let .Some(text) = git_read("${git_dir}/commondir", GIT_POINTER_MAX) else { return false }
+        common = git_from(git_dir, git_line(text))
+        if git_kind("${common}/objects") != 0x4000u16 { return false }
+    }
+    git_kind("${common}/refs") == 0x4000u16
+}
+
+/// Where the `.git` file of `dir` leads: it must say `gitdir: `.
+priv fn git_pointer(dir: str) -> Option<str> needs { std.os.Libc } {
+    let .Some(text) = git_read("${dir}/.git", GIT_POINTER_MAX) else { return .None }
+    let line: str = git_line(text)
+    if line.len() <= 8u64 || !line.starts_with("gitdir: ") { return .None }
+    .Some(git_from(dir, line[8u64..line.len()].clone()))
+}
+
+/// `dir` is the top of a worktree: its `.git` is, or leads to, a repository's data.
+priv fn git_marks(dir: str) -> bool needs { std.os.Libc } {
+    let marker: str = if dir == "/" { "/.git" } else { "${dir}/.git" }
+    // Where there is none, this one call is all it costs.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_code(marker, mut st) != 0i32 { return false }
+    let kind: u16 = std.sys.stat_mode(st) & 0xF000u16
+    match if kind == 0xA000u16 { git_kind(marker) } else { kind } {
+        0x4000u16 => git_is_dir(marker),
+        0x8000u16 => match git_pointer(dir) {
+            .Some(target) => git_is_dir(target),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+/// `git.discover`, passing over every `.git` that is not one, as `git` does. One difference: at a
+/// `.git` file that leads nowhere `git` gives up, and this walks on.
+priv fn code_discover(start: str) -> git.Repo
+    needs { std.sys.Fs, std.os.Libc } fails { git.Error, std.sys.IoError }
+{
+    let at: str = std.sys.Fs.resolve(start)?
+    while !git_marks(at) {
+        if at.len() <= 1u64 { fail git.Error.NotARepo }
+        at = std.path.parent(at) ?? "/"
+    }
+    git.discover(at)?
+}

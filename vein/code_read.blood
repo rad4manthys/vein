@@ -99,10 +99,15 @@ priv fn code_read_link(
 
 /// A directory where `HEAD` or the index has a file or a submodule: only a checked out submodule
 /// has content, the commit it is at, written as `git diff` writes it.
-priv fn code_read_submodule(root: str, rel: str) -> CodeBlob needs { std.sys.Fs } {
+priv fn code_read_submodule(root: str, rel: str) -> CodeBlob needs { std.sys.Fs, std.os.Libc } {
     let path: str = std.path.join(root, rel)
+    // Git refuses a submodule whose `.git` is not one; taken for unchanged it would hide work.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if !git_marks(path) && std.os.lstat_code(std.path.join(path, ".git"), mut st) == 0i32 {
+        return code_problem("could not read the submodule: its .git is not a repository")
+    }
     try {
-        let sub: git.Repo = git.discover(path)?
+        let sub: git.Repo = code_discover(path)?
         if sub.root == root { return CodeBlob {} }
         match git.refs.resolve_head(sub)? {
             .Some(id) => code_text_blob(CODE_MODE_SUBMODULE, "Subproject commit ${id.to_hex()}\n"),
@@ -111,7 +116,7 @@ priv fn code_read_submodule(root: str, rel: str) -> CodeBlob needs { std.sys.Fs 
     } catch {
         git.Error.NotARepo => CodeBlob {},
         std.sys.IoError { .. } => code_problem("could not read the submodule"),
-        other => code_problem("could not read the submodule: ${other}"),
+        other => code_problem("could not read the submodule: ${code_git_words(other)}"),
     }
 }
 
@@ -132,7 +137,7 @@ priv fn code_read_head(
     } catch {
         git.Error.PathNotFound => CodeBlob {},
         std.sys.IoError { .. } => code_problem("could not read the file from HEAD"),
-        other => code_problem("could not read the file from HEAD: ${other}"),
+        other => code_problem("could not read the file from HEAD: ${code_git_words(other)}"),
     }
 }
 

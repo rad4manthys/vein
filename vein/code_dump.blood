@@ -45,6 +45,7 @@ priv fn code_dump_text(dir: str, file: Option<str>, mut out: str) -> Result<(), 
     let Some(want) = file else {
         out.push("root\t${code_safe_label(snap.root)}\nbranch\t${snap.branch}\n")
         out.push("files\t${snap.files.len()}\tmore\t${snap.more}\ttook_us\t${snap.took_ns / 1_000u64}\n")
+        if !snap.note.is_empty() { out.push("note\t${snap.note}\n") }
         for f in snap.files {
             out.push("${f.kind}\t${f.staged}\t${f.unstaged}\t${f.counted}\t${f.added}\t${f.removed}\t${f.label}\n")
         }

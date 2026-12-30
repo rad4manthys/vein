@@ -9,7 +9,7 @@ A GPU terminal for people who run coding agents all day. Written in [Blood](http
 ## What it does
 
 - **Shows what each agent is doing.** A pane running Claude Code is marked working, needs you, done or failed. `Ctrl+Shift+A` jumps to the next one that needs you, and you can get a desktop notification. It uses real hook events and never edits your Claude settings. Other agents can send the [same events](docs/AGENT-EVENTS.md).
-- **Shows the code your agents change.** `Ctrl+;` switches the window between your terminals and the changed files of the current Git repository, with a syntax-coloured diff that updates while an agent works. `Enter` opens the file in `$VISUAL`, `$EDITOR` or Neovim, in the diff's place. The view itself only reads the repository and never runs its hooks or filters.
+- **Shows the code your agents change.** `Ctrl+;` switches the window between your terminals and the changed files of the current Git repository and of the others your agent worked in, with a syntax-coloured diff that updates while an agent works. `Enter` opens the file in `$VISUAL`, `$EDITOR` or Neovim, in the diff's place. `s`, `u` and `c` stage, unstage and commit, and copying from the diff leaves the line numbers out. Looking only reads the repository; nothing is written, and none of its hooks or filters run, until you press one of those three keys.
 - **Prints text fast.** See the numbers below.
 - **Tabs, splits, search and a command palette**, without tmux.
 - **Settings you can click:** themes, any installed monospace font with its size and weight, and opacity. They are saved to a small TOML file that reloads when it changes.
@@ -191,7 +191,7 @@ cd ~/.local/wgpu-native/lib && cp libwgpu_native.so.stock new.so && mv new.so li
 
 ## Use
 
-- `Ctrl+;` opens the code view. There, `j`/`k` choose a file, `n`/`p` jump between changes, `Enter` edits and `Ctrl+Shift+F` searches.
+- `Ctrl+;` opens the code view. There, `j`/`k` choose a file, `[`/`]` jump between repositories, `n`/`p` jump between changes, `Enter` edits and `Ctrl+Shift+F` searches. `s` stages the file, `u` unstages it and `c` commits with your own `git commit`; `Ctrl+Shift+C` copies the selected lines without numbers or signs.
 - `Ctrl+Shift+T` opens a tab, `Ctrl+Shift+O` splits right, `Ctrl+Shift+E` splits down and `Ctrl+Shift+F` searches. The palette and Settings > Shortcuts list the rest.
 - The config file is `~/.config/vein/config.toml`. Most options can also be changed in the settings window.
 - `vein --server` starts background mode and `vein --server-stop` ends it, along with its windows.

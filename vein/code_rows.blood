@@ -6,6 +6,7 @@ priv const CODE_PLAIN_MAX: u64 = 8_388_608u64
 priv const CODE_BINARY_PROBE: u64 = 8_192u64
 priv const CODE_ROWS_MAX: u64 = 20_000u64
 priv const CODE_CONTEXT: u64 = 3u64
+priv const CODE_ODD_NOTE: str = "the name is not valid UTF-8: Vein cannot show this file"
 
 priv fn code_diff(root: str, file: CodeFile) -> Result<CodeDiff, CodeError> needs { std.sys.Fs, std.os.Libc } {
     try {
@@ -13,7 +14,7 @@ priv fn code_diff(root: str, file: CodeFile) -> Result<CodeDiff, CodeError> need
     } catch {
         git.Error.NotARepo => .Err(.NoRepository),
         std.sys.IoError { path, .. } => .Err(code_failed("could not read ${path}")),
-        other => .Err(code_failed("${other}")),
+        other => .Err(code_failed(code_git_words(other))),
     }
 }
 
@@ -25,11 +26,17 @@ priv fn code_diff_repo(root: str, file: CodeFile) -> CodeDiff
         code_note(mut out, "nested repository: open a terminal inside it to see its changes")
         return out
     }
-    let repo: git.Repo = git.discover(root)?
+    if file.odd {
+        code_note(mut out, CODE_ODD_NOTE)
+        return out
+    }
+    let repo: git.Repo = code_discover(root)?
+    // Not the repository around one that stopped being one.
+    if repo.root != root { fail git.Error.NotARepo }
     let store: git.object.Store = git.object.Store.open(repo)?
     let tree: Option<git.Oid> = code_head_tree(repo, mut store)?
     if file.path.contains("\u{fffd}") && code_odd_name(code_index(repo)?, file.path) {
-        code_note(mut out, "the name is not valid UTF-8: Vein cannot show this file")
+        code_note(mut out, CODE_ODD_NOTE)
         return out
     }
     let (old, new) = code_sides(repo.root, mut store, tree, file, CODE_PLAIN_MAX)
@@ -180,8 +187,9 @@ priv fn code_add_line(
     }
     let raw: str = code_line(side, data, i)
     let from: u32 = out.spans.len().to_u32()
-    let text: str = code_safe(raw, side.spans.view_of(), mut out.spans)
-    out.rows.push(CodeRow { kind: kind, old_no: old_no, new_no: new_no, text: text, span_from: from, span_to: out.spans.len().to_u32() })
+    let tabs: Vec<CodeTab> = []
+    let text: str = code_safe_row(raw, side.spans.view_of(), mut out.spans, mut tabs)
+    out.rows.push(CodeRow { kind: kind, old_no: old_no, new_no: new_no, text: text, span_from: from, span_to: out.spans.len().to_u32(), tabs: move tabs })
     if i + 1u64 == side.starts.len() && data[data.len - 1u64] != '\n' {
         code_note(mut out, "No newline at end of file")
     }

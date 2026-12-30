@@ -26,10 +26,12 @@ else. One per change.
 ## The command
 
 ```sh
-[ -S "$VEIN_AGENT_SOCKET" ] && "$VEIN_BIN" --agent-event NAME --state STATE [--session ID]
+[ -S "$VEIN_AGENT_SOCKET" ] && "$VEIN_BIN" --agent-event NAME --state STATE [--session ID] [--repo PATH]
 ```
 
-`NAME` is the agent (`codex`, `cursor`, ...), `ID` tells its sessions apart. It prints nothing,
+`NAME` is the agent (`codex`, `cursor`, ...), `ID` tells its sessions apart. `PATH` is any file or
+directory in a repository the agent works on (see [Repositories](#repositories)); a relative one is
+taken against the current directory, and `--repo` can be given again. It prints nothing,
 always exits 0 and does nothing outside Vein. Test the socket first, as above: a tmux session can
 outlive Vein, and `VEIN_BIN` then points at whatever took its process number. A pane's shell is
 given:
@@ -89,11 +91,61 @@ Open questions:
 - `PermissionRequest` carries no tool call id, so another call of the same tool by the same agent
   finishing still ends it.
 
+## Repositories
+
+Vein keeps, per pane and in memory only, the Git repositories its agents worked in, last worked in
+first, at most 16 (the oldest dropped). The list stays as long as the pane, so the work can be
+reviewed after the agent is done: `SessionEnd`, `/clear`, a new session and the pane's command
+ending leave it. Only the session that owns the pane, subagents included, adds to it; `OSC 7501` and
+other printed output never do.
+
+A Claude hook names:
+
+- `cwd`, on every event except `SessionEnd`;
+- `tool_input.file_path` and `tool_input.notebook_path` of a finished tool (`PostToolUse`,
+  `PostToolUseFailure`);
+- paths in `tool_input.command` of a finished `Bash`, `Monitor` or `PowerShell` call, quoted or
+  not: absolute, `~/`, `$HOME/` and `${HOME}/` ones, any other word that holds a `/`, and the
+  directory of `cd` and `git -C`. URLs (`://`) are left out.
+
+The command is read as words, not parsed by a shell; nothing is expanded or run, and heredoc bodies
+and comments are words too. Relative ones are taken against `cwd`, then against each `cd` that opens
+a simple command (at the start, or after `&&`, `||`, `;`, `|`, `(` or a new line). After a `cd` to
+an unknown variable, `-` or a substitution they are skipped until an absolute `cd`. A `cd` inside a
+subshell is followed past its end.
+
+Bounds: paths in 32 different parent directories and 64 names, besides 32 directories of `cd` and
+`git -C`; after 512 path words only `cd` and `git -C` are read; after 63 of those, neither is, and
+relative words are skipped.
+
+Each path stands for the nearest directory at or above it whose `.git` Git would accept: a
+directory with `HEAD`, `objects` and `refs` (the last two may be where `commondir` says), or a
+`gitdir:` file that leads to one. Any other `.git`, an empty directory included, is passed over, in
+the hook and in Code. Worktrees and nested repositories count as themselves. The path need not exist; `.` and `..` are
+folded without following links; paths inside a `.git` count for nothing. A path that was only read
+counts like an edited one. Paths are looked at last named first, until the 16 repositories a pane
+keeps are found.
+
+The `cwd`'s repository is listed when first seen. It moves up the list only when a finished shell
+command names no other repository, or when a path or command names it.
+
+Not seen: a bare name (`cat file`, which is in a repository already named by `cwd` or `cd`),
+variables other than `HOME`, `~user`, globs in a repository's own name, `pushd`, a `cd` inside
+quotes or after `then`, `do` or `{`, paths relative to `git -C`'s directory, paths inside a quoted
+script that starts with one (`sh -c "/bin/x /repo"`), and what a script writes on its own.
+
 ## Socket
 
 One per Vein process, `agent-PID.sock` in the directory described in `vein/README.md`, with the same
-owner, mode and peer checks. One frame per connection, at most 512 bytes: version 1, kind 3, token,
-start time (monotonic ns), state (0-5: none, idle, working, needs-you, done, failed), end flag,
-kind of event (0-7), a 64-bit hash of who asked (`agent_id` and tool name), owner. Unknown tokens and malformed frames are dropped. Prompts, messages, tool input and paths
-never leave the hook: it reads the session id, agent id, tool name, notification type and
-background task types, sends only the session id and the hash, and stores and logs nothing.
+owner, mode and peer checks. One frame per connection: version 1, kind 3, token, start time
+(monotonic ns), state (0-5: none, idle, working, needs-you, done, failed), end flag, kind of event
+(0-7), a 64-bit hash of who asked (`agent_id` and tool name), owner; at most 512 bytes. With
+repositories it is kind 4: the same, then a count (1-16) and for each a flag (1: worked there, 0:
+only the `cwd`) and its root (absolute, no NUL, at most 4096 bytes); at most 16 KiB. Roots that do
+not fit are left out, so the state still arrives. Unknown tokens and malformed frames are dropped.
+
+Privacy: the hook reads the session id, agent id, tool name, notification type, background task
+types, `cwd` and, of a finished tool, its file path or command. It sends the session id, the hash
+and **the roots of repositories**. Prompts, messages, commands, file names and file contents never
+leave it. It asks the file system whether paths and their `.git` exist, reads `HEAD`, `commondir` and
+a `.git` file only to tell whether that is a repository, and stores and logs nothing.

@@ -1,0 +1,362 @@
+/// The repositories of a pane's agent: what a command and a hook's input name, which repository is
+/// around each, the socket's limits and whose list it is.
+namespace vein
+
+priv fn at_words(command: str) -> str {
+    let w: AgentWords = agent_words_new()
+    for i in 0u64..command.len() {
+        agent_words_push(mut w, command.byte(i))
+    }
+    agent_words_end(mut w)
+    std.text.join(w.found, ",")
+}
+
+test "vein repos: the paths a shell command names" {
+    let cases: Vec<(str, str)> = [
+        ("ls /a /a ~/b $$HOME/c $${HOME}/d rel ./e $$X/f", r"/a,~/b,$HOME/c,${HOME}/d,./e"),
+        (r#"cat "/p q/r" '/s t' "$HOME"/u $HOME/"v w""#, r"/p q/r,/s t,$HOME/u,$HOME/v w"),
+        (r"ls /a\ b /c\;d", "/a b,/c;d"),
+        ("true;cat </in >/out 2>/err|tee /t&&(ls /p)", "/in,/out,/err,/t,/p"),
+        ("sed -i x Projects/foo/f", "Projects/foo/f"),
+        ("cd sub && ls", "sub"),
+        (r#"cd -- "My Repo"; cd other"#, "My Repo,My Repo/other"),
+        ("cd Projects/foo && make && cd ../bar && git commit", "Projects/foo,Projects/foo/../bar"),
+        ("cd /a; cat src/x | (cd b && ls c/d) || git -C ../e log", "/a,/a/src/x,/a/b,/a/b/c/d,/a/b/../e"),
+        ("make && cd later", "later"),
+        ("cd ~ && ls x/y", "~,~/x/y"),
+        ("cd; ls x/y", "~,~/x/y"),
+        // Somewhere unknown: relative words are skipped until an absolute `cd`.
+        ("cd $$X && cat r/f; git -C r x; ls /abs; cd s; t/u; cd /k && ls m/n", "/abs,/k,/k/m/n"),
+        ("cd - && a/b; cd $$(pwd) && c/d; cd `pwd`; e/f; cd $$HOME/$$p; g/h; cd /x", "/x"),
+        // Not at the start of a command, or inside quotes: not followed.
+        (r#"echo cd no/x; echo "a; cd z" && ls q/r"#, "no/x,q/r"),
+        ("curl https://h/p file://x // -I../i A=rel B=d/e", "d/e"),
+        ("git -C ../r status", "../r"),
+        ("git -c a.b=1 --no-pager -C r log; git log -C nope", "r"),
+        ("x --git-dir=/g/.git --out=/o", "/g/.git,/o"),
+        (r#"bash -c "cd /q && make /r""#, "/q,/r"),
+        ("# it's fine\nsed -i s/a/b/ /after \\\n /next", "s/a/b/,/after,/next"),
+        ("cat > /f <<'EOF'\ndon't stop: \"/g\"\nEOF\ncd /h", "/f,/g,/h"),
+    ]
+    for (command, want) in cases {
+        let got: str = at_words(command)
+        std.test.assert_msg(got == want, "${command}: got [${got}]")
+    }
+
+    // A directory counts once however many of its files are named; the bounds hold.
+    let files: str = ""
+    let dirs: str = ""
+    for i in 0u64..200u64 {
+        files = "${files} /d/f${i}"
+        dirs = "${dirs} /d${i}/f"
+    }
+    let bounds: Vec<(str, u64, str)> = [
+        (files.clone(), AGENT_MAX_NAMES, "/d/f63"),
+        (dirs, AGENT_MAX_PARENTS, "/d31/f"),
+        ("${files}; cd /z", AGENT_MAX_NAMES + 1u64, "/z"),
+        // Past the `cd`s followed, relative words are left alone; absolute ones still count.
+        ("${std.text.repeat("cd a;", AGENT_MAX_FOLLOWED)} b/c /z/y", AGENT_MAX_DIRS + 1u64, "/z/y"),
+        // Past the path words read, `cd` is still followed.
+        ("${std.text.repeat(" a/b", AGENT_MAX_PATH_WORDS)} /late; cd /z; e/f", 2u64, "/z"),
+    ]
+    for (command, count, last) in bounds {
+        let got: Vec<str> = std.text.split(at_words(command), ",")
+        std.test.assert_msg(got.len() == count && got[count - 1u64] == last, "${count}: ${got.len()} paths")
+    }
+    // A word longer than a path is dropped, and only that word.
+    assert at_words("ls /${std.text.repeat("x", 5000u64)} /ok") == "/ok"
+}
+
+priv fn at_scanned(json: str, step: u64) -> AgentScan {
+    let s: AgentScan = agent_scan_new()
+    s.tool_paths = true
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(json))
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let end: u64 = std.num.min(at + step, bytes.len())
+        agent_scan(mut s, bytes.view_of()[at..end])
+        at = end
+    }
+    s
+}
+
+test "vein repos: cwd and the top-level tool_input are decoded" {
+    // JSON, then `cwd|files|command paths`.
+    let cases: Vec<(str, str)> = [
+        (r#"{"cwd":"/w","tool_input":{"command":"ls /a\n\tcat \"/b c\" \\\n/d","file_path":"/e","notebook_path":"/n"}}"#, "/w|/e,/n|/a,/b c,/d"),
+        (r#"{"cwd":"\/w\u002fx","tool_input":{"file_path":"/\u00e9\u20ac\ud83d\ude00"}}"#, "/w/x|/é€😀|"),
+        (r#"{"cwd":"/w\ud800z","tool_input":{"file_path":"/a\u0000b","command":"ls\u0000/c"}}"#, "/w\u{fffd}z||/c"),
+        (r#"{"tool_input":{"edits":[{"file_path":"/no","command":"ls /no"}],"x":{"cwd":"/no"}},"tool_response":{"file_path":"/no","tool_input":{"command":"ls /no"}}}"#, "||"),
+        (r#"{"tool_input":["file_path","/no"],"file_path":"/no","command":"ls /no"}"#, "||"),
+        (r#"{"prompt":"\",\"cwd\":\"/no","cwd":"/yes"}"#, "/yes||"),
+        ("{\"cwd\":\"/${std.text.repeat("x", 5000u64)}\",\"tool_input\":{\"file_path\":\"/f\"}}", "|/f|"),
+    ]
+    for (json, want) in cases {
+        for step in [1u64, 7u64, 65_536u64] {
+            let s: AgentScan = at_scanned(json, step)
+            let got: str = "${s.cwd}|${std.text.join(s.files, ",")}|${std.text.join(s.command.found, ",")}"
+            std.test.assert_msg(got == want, "${json} by ${step}: got [${got}]")
+        }
+    }
+}
+
+/// Roots as text, the temporary directory as `@`, worked ones marked `*`.
+priv fn at_show(roots: [AgentRoot], dir: str) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..roots.len {
+        out.push("${roots[i].root.replace(dir, "@")}${if roots[i].worked { "*" } else { "" }}")
+    }
+    std.text.join(out, " ")
+}
+
+/// A finished tool's event, or another, as Claude Code writes it.
+priv fn at_recorded(event: str, tool: str, cwd: str, input: str) -> str {
+    r#"{"session_id":"s","transcript_path":"/t.jsonl","cwd":"CWD","permission_mode":"default","hook_event_name":"EVENT","tool_name":"TOOL","tool_input":INPUT,"tool_response":{"stdout":"/decoy","filePath":"/decoy"},"tool_use_id":"toolu_1"}"#
+        .replace("CWD", cwd)
+        .replace("EVENT", event)
+        .replace("TOOL", tool)
+        .replace("INPUT", input)
+}
+
+test "vein repos: the repositories events name, in temporary checkouts" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Poll.Live, std.os.Libc } {
+        try {
+            let dir: str = ciot_temp_dir("repos")?
+            defer { let _ = ciot_remove_tree(dir) }
+            for d in ["a/.git/hooks", "a/src", "wt/deep", "plain"] {
+                std.sys.Fs.make_dir_all("${dir}/${d}")?
+            }
+            // As little as counts as a repository's data.
+            for d in ["a/.git", "b/.git", "b/vendor/n/.git", "My Repo/.git", "wt/elsewhere"] {
+                std.sys.Fs.make_dir_all("${dir}/${d}/objects")?
+                std.sys.Fs.make_dir_all("${dir}/${d}/refs")?
+                std.sys.Fs.write("${dir}/${d}/HEAD", std.bytes.of_str("ref: refs/heads/main\n"))?
+            }
+            std.sys.Fs.write("${dir}/wt/.git", std.bytes.of_str("gitdir: elsewhere"))?
+
+            // Event, tool, `cwd` below the temporary directory, `tool_input`, roots.
+            let cases: Vec<(str, str, str, str, str)> = [
+                ("PostToolUse", "Write", "", r#"{"file_path":"@/a/src/new/file.rs","content":"/x"}"#, "@/a*"),
+                ("PostToolUse", "Edit", "/a", r#"{"file_path":"@/b/x","old_string":"a","new_string":"b"}"#, "@/a @/b*"),
+                ("PostToolUse", "Read", "/a", r#"{"file_path":"@/plain/x"}"#, "@/a"),
+                ("PostToolUse", "NotebookEdit", "", r#"{"notebook_path":"@/b/vendor/n/nb.ipynb","new_source":""}"#, "@/b/vendor/n*"),
+                ("PostToolUse", "Write", "", r#"{"file_path":"@/wt/deep/x"}"#, "@/wt*"),
+                ("PostToolUse", "Write", "/a", r#"{"file_path":"@/a/.git/hooks/x"}"#, "@/a"),
+                ("PostToolUse", "Bash", "/a/src", r#"{"command":"cargo build"}"#, "@/a*"),
+                ("PostToolUse", "Bash", "/a", r#"{"command":"cd ../b && make; cat /etc/hosts","description":"d"}"#, "@/a @/b*"),
+                ("PostToolUseFailure", "Bash", "", r#"{"command":"git -C b/vendor/n log; ls ~/a/src/.. $HOME/wt \"@/My Repo/f\""}"#, "@/b/vendor/n* @/a* @/wt* @/My Repo*"),
+                ("PostToolUse", "Bash", "", r#"{"command":"sed -i s/x/y/ @/a/src/../../b/x @/b/y /"}"#, "@/b*"),
+                ("PostToolUse", "Monitor", "", r#"{"command":"tail -f @/b/log"}"#, "@/b*"),
+                ("PostToolUse", "Grep", "/a", r#"{"command":"ls @/b","pattern":"x"}"#, "@/a"),
+                ("PermissionRequest", "Bash", "/a", r#"{"command":"rm @/b/x"}"#, "@/a"),
+                ("UserPromptSubmit", "", "/plain", r#"{}"#, ""),
+                // An agent started in a folder without a repository, naming them relatively.
+                ("PostToolUse", "Bash", "", r#"{"command":"sed -i x a/src/f"}"#, "@/a*"),
+                ("PostToolUse", "Bash", "", r#"{"command":"cd a && make && cd ../b && git commit"}"#, "@/a* @/b*"),
+                ("PostToolUse", "Bash", "", r#"{"command":"cd $DIR && cat a/src/f"}"#, ""),
+                // Siblings count as one directory, and each repository among them is still found.
+                ("PostToolUse", "Bash", "", r#"{"command":"ls @/plain @/a @/b"}"#, "@/a* @/b*"),
+                // In the order last named.
+                ("PostToolUse", "Bash", "", r#"{"command":"ls @/a @/b @/a/src"}"#, "@/b* @/a*"),
+            ]
+            for (event, tool, cwd, input, want) in cases {
+                let finished: bool = event.starts_with("PostToolUse")
+                let json: str = at_recorded(event, tool, "@${cwd}", input).replace("@", dir)
+                let s: AgentScan = agent_scan_new()
+                s.tool_paths = finished
+                agent_scan(mut s, std.bytes.of_str(json).view_of())
+                let got: str = at_show(agent_roots(s, finished, dir).view_of(), dir)
+                std.test.assert_msg(got == want, "${event} ${tool} ${input}: got [${got}]")
+            }
+
+            // Other agents name a repository on the command line.
+            let args: Vec<(Vec<str>, str)> = [
+                (["--state", "working", "--repo", "@/a/src/x"], "@/a*"),
+                (["--state", "done", "--repo", "~/b", "--session", "s", "--repo", "@/wt"], "@/b* @/wt*"),
+                (["--state", "working", "--repo", "@/plain"], ""),
+                (["--state", "working", "--repo", ""], ""),
+                (["--state", "working", "--repo"], ""),
+                (["--state", "none", "--repo", "@/a"], ""),
+            ]
+            for (rest, want) in args {
+                let words: Vec<str> = ["--agent-event", "codex"]
+                for r in rest {
+                    words.push(r.replace("@", dir))
+                }
+                let s: AgentScan = agent_scan_new()
+                let .Some(ev) = agent_event_from_args(words.view_of(), mut s, 1u64, dir) else {
+                    std.test.fail_msg("no event")
+                    return
+                }
+                let got: str = at_show(ev.repos.view_of(), dir)
+                std.test.assert_msg(got == want, "${std.text.join(rest.clone(), " ")}: got [${got}]")
+            }
+        } catch {
+            err => fail err,
+        }
+    }
+}
+
+priv fn at_roots_event(roots: Vec<AgentRoot>) -> VsAgentEvent {
+    VsAgentEvent { token: "t", at_ns: 7u64, state: .Working, end: false, owner: "claude:s", repos: roots.clone() }
+}
+
+priv fn at_root(root: str) -> AgentRoot {
+    AgentRoot { root: root.clone(), worked: true }
+}
+
+/// What the server makes of `ev`'s frame: the roots it carries, or why it is refused.
+priv fn at_carried(ev: VsAgentEvent) -> str {
+    let frame: std.bytes.Bytes = vs_encode_agent(ev)
+    try {
+        let got: VsAgentEvent = vs_decode_agent(frame.view_of()[4u64..frame.len()])?
+        at_show(got.repos.view_of(), "-none-")
+    } catch {
+        VsBad { why } => why,
+    }
+}
+
+/// A roots frame written by hand, so that it can be wrong.
+priv fn at_forged(count: u8, flag: u8, root: str) -> str {
+    let plain: std.bytes.Bytes = vs_encode_agent(at_roots_event([]))
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_bytes(plain.view_of()[7u64..plain.len()])
+    body.push_byte(count)
+    body.push_byte(flag)
+    vs_put_str(mut body, root)
+    let frame: std.bytes.Bytes = vs_frame(VS_AGENT_REPOS, body)
+    try {
+        let _ = vs_decode_agent(frame.view_of()[4u64..frame.len()])?
+        ""
+    } catch {
+        VsBad { why } => why,
+    }
+}
+
+test "vein repos: the frame's limits, and the state arrives when roots do not fit" {
+    let long: str = "/${std.text.repeat("x", 4095u64)}"
+    assert at_carried(at_roots_event([at_root("/a"), AgentRoot { root: "/b c", worked: false }])) == "/a* /b c"
+    // No roots: the frame of before.
+    let plain: std.bytes.Bytes = vs_encode_agent(at_roots_event([]))
+    assert plain.view_of()[6u64] == VS_AGENT
+    // Roots that may not be sent are left out.
+    assert at_carried(at_roots_event([at_root("rel"), at_root("/n\0"), at_root("${long}y"), at_root("/ok")])) == "/ok*"
+    assert at_carried(at_roots_event([at_root("rel")])) == ""
+
+    // Three of the longest fit, the last three; the event itself is whole.
+    let big: Vec<AgentRoot> = [at_root("/first")]
+    for _ in 0u64..5u64 {
+        big.push(at_root(long))
+    }
+    big.push(at_root("/last"))
+    let frame: std.bytes.Bytes = vs_encode_agent(at_roots_event(big))
+    assert frame.len() - 4u64 <= VS_MAX_AGENT_REPOS
+    try {
+        let got: VsAgentEvent = vs_decode_agent(frame.view_of()[4u64..frame.len()])?
+        assert got.state == .Working && got.owner == "claude:s" && got.repos.len() == 4u64 && got.repos[3u64].root == "/last"
+    } catch {
+        VsBad { why } => std.test.fail_msg(why),
+    }
+
+    let cases: Vec<(u8, u8, str, str)> = [
+        (1u8, 1u8, "/a", ""),
+        (0u8, 1u8, "/a", "bad root count"),
+        (17u8, 1u8, "/a", "bad root count"),
+        (2u8, 1u8, "/a", "truncated"),
+        (1u8, 2u8, "/a", "unknown flag"),
+        (1u8, 1u8, "a/b", "root not absolute"),
+        (1u8, 1u8, "", "root not absolute"),
+        (1u8, 1u8, "/a\0b", "NUL byte"),
+        (1u8, 1u8, "${long}y", "string too long"),
+    ]
+    for (count, flag, root, want) in cases {
+        let got: str = at_forged(count, flag, root)
+        std.test.assert_msg(got == want, "${count} ${flag}: got [${got}], want [${want}]")
+    }
+}
+
+/// Sends a hook's roots to the pane holding `token`: `root` or `?root` (only standing there).
+priv fn at_hooked(mut app: BtApp, token: str, session: str, roots: str, at_ns: u64, end: bool = false) {
+    let named: Vec<AgentRoot> = Vec.new<AgentRoot>()
+    for r in std.text.split(roots, " ") {
+        if r.starts_with("?") {
+            named.push(AgentRoot { root: r[1u64..r.len()].clone(), worked: false })
+        } else if !r.is_empty() {
+            named.push(at_root(r))
+        }
+    }
+    bt_agent_event(mut app, VsAgentEvent {
+        token: token.clone(), at_ns, state: if end { AgentState.Off } else { .Working }, end, owner: "claude:${session}", repos: move named,
+    })
+}
+
+priv fn at_listed(p: AgentPane) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    for r in agent_repos(p) {
+        out.push("${r.root}:${r.touched_ns}")
+    }
+    std.text.join(out, " ")
+}
+
+test "vein repos: each pane lists what its own sessions worked in, newest first" {
+    provide {
+        ui.WindowHost,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.Fs.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ui.desktop.Host.Memory,
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let .Some(other) = dmtm_bt_multi_win() else { assert false; return }
+        app.wins.push(move other)
+        app.wins[0u64].model.panes[0u64].agent_token = "a"
+        app.wins[1u64].model.panes[0u64].agent_token = "b"
+
+        // The first pane, after each step.
+        at_hooked(mut app, "a", "s", "?/home", 1u64)
+        at_hooked(mut app, "a", "s", "?/home /x /y", 2u64)
+        assert at_listed(app.wins[0u64].model.panes[0u64].agent) == "/y:2 /x:2 /home:1"
+        // Standing somewhere does not move it up; working there does.
+        at_hooked(mut app, "a", "s", "?/home ?/x", 3u64)
+        assert at_listed(app.wins[0u64].model.panes[0u64].agent) == "/y:2 /x:2 /home:1"
+        at_hooked(mut app, "a", "s", "/x", 5u64)
+        // A hook that started earlier and arrived later still counts, in its place.
+        at_hooked(mut app, "a", "s", "/late", 4u64)
+        assert at_listed(app.wins[0u64].model.panes[0u64].agent) == "/x:5 /late:4 /y:2 /home:1"
+
+        // Another session, another pane and printed output add nothing here.
+        at_hooked(mut app, "a", "nested", "/no", 6u64)
+        at_hooked(mut app, "b", "t", "/other", 6u64)
+        let _ = agent_report(mut app.wins[0u64].model.panes[0u64].agent, .Done, 7u64)
+        assert at_listed(app.wins[0u64].model.panes[0u64].agent) == "/x:5 /late:4 /y:2 /home:1"
+        assert at_listed(app.wins[1u64].model.panes[0u64].agent) == "/other:6"
+
+        // The session ends and its command too: the list stays for review. A late hook of it adds
+        // nothing, and the next session adds to the same list.
+        at_hooked(mut app, "a", "s", "/end", 9u64, true)
+        at_hooked(mut app, "a", "s", "/stale", 8u64)
+        let _ = agent_command_end(mut app.wins[0u64].model.panes[0u64].agent, 0i64, 10u64)
+        assert at_listed(app.wins[0u64].model.panes[0u64].agent) == "/x:5 /late:4 /y:2 /home:1"
+        at_hooked(mut app, "a", "u", "/u", 11u64)
+        assert at_listed(app.wins[0u64].model.panes[0u64].agent) == "/u:11 /x:5 /late:4 /y:2 /home:1"
+
+        at_hooked(mut app, "a", "u", "", 12u64, true)
+        for i in 0u64..20u64 {
+            at_hooked(mut app, "a", "v", "/r${i}", 20u64 + i)
+        }
+        let kept: Vec<AgentRepo> = agent_repos(app.wins[0u64].model.panes[0u64].agent)
+        assert kept.len() == AGENT_REPOS_MAX && kept[0u64].root == "/r19" && kept[15u64].root == "/r4"
+    }
+}

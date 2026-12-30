@@ -1,0 +1,645 @@
+/// The hook's side of a pane's repositories: the paths an event names, and the repository around
+/// each. Nothing is expanded or run; only of a `.git` that is there is it asked whether it is one
+/// (`git_dir.blood`).
+namespace vein
+
+/// The bounds on one command. Paths that share a parent directory count once against the first;
+/// the next two bound the names kept and the directories `cd` and `git -C` name. Past
+/// `AGENT_MAX_PATH_WORDS` only `cd` and `git -C` are still read, and past `AGENT_MAX_FOLLOWED` of
+/// those, neither is, and relative paths are left alone.
+priv const AGENT_MAX_PARENTS: u64 = 32u64
+priv const AGENT_MAX_NAMES: u64 = 64u64
+priv const AGENT_MAX_DIRS: u64 = 32u64
+priv const AGENT_MAX_PATH_WORDS: u64 = 512u64
+priv const AGENT_MAX_FOLLOWED: u64 = 64u64
+
+/// What the scan keeps the open string for.
+priv const AGENT_SHORT: u8 = 0u8
+priv const AGENT_PATH: u8 = 1u8
+priv const AGENT_COMMAND: u8 = 2u8
+
+/// What the next word of a command is.
+priv const AGENT_WORD: u8 = 0u8
+priv const AGENT_CD: u8 = 1u8
+priv const AGENT_GIT: u8 = 2u8
+priv const AGENT_GIT_DIR: u8 = 3u8
+priv const AGENT_GIT_VALUE: u8 = 4u8
+
+/// A plain word scan of a shell command, a byte at a time; not a shell parser. It keeps the words
+/// that are paths, and follows `cd` so that a relative one is taken against the right directory.
+priv struct AgentWords {
+    priv word: std.bytes.Bytes,
+    /// The word is longer than a path can be.
+    priv long: bool = false,
+    priv quote: u8 = 0u8,
+    /// In quotes, at the first blank: 1 keeps blanks (the word is a path), 2 splits at them.
+    priv group: u8 = 0u8,
+    priv escaped: bool = false,
+    priv expect: u8 = 0u8,
+    /// The next word opens a simple command.
+    priv at_start: bool = true,
+    /// Where relative words stand: empty is the event's `cwd`, else what `cd` made of it.
+    priv here: str = "",
+    /// A `cd` went somewhere unknown: relative words mean nothing until an absolute one.
+    priv lost: bool = false,
+    /// The names found, in order, as written or joined to `here`.
+    priv found: Vec<str> = [],
+    priv parents: Vec<str> = [],
+    priv names: u64 = 0u64,
+    priv dirs: u64 = 0u64,
+    priv path_words: u64 = 0u64,
+    priv followed: u64 = 0u64,
+}
+
+priv fn agent_words_new() -> AgentWords {
+    AgentWords { word: std.bytes.Bytes.new() }
+}
+
+priv fn agent_is_path(word: str) -> bool {
+    word.starts_with("/") || word.starts_with("~/") || word.starts_with(r"$HOME/") || word.starts_with(r"${HOME}/")
+}
+
+/// Whether a quoted word that opens like this may hold blanks: an absolute or home path, or
+/// `name=` one.
+priv fn agent_starts_path(word: str) -> bool {
+    let eq: u64 = word.find("=") ?? word.len()
+    agent_is_path(word) || (eq < word.len() && agent_is_path(word[(eq + 1u64)..word.len()].clone()))
+}
+
+priv fn agent_is_home(word: str) -> bool {
+    word == "~" || word == r"$HOME" || word == r"${HOME}"
+}
+
+/// `word` as it is to be resolved: absolute and home paths as written, a relative one joined to
+/// where the command stands. None when that is not known: another variable, another user's `~`.
+priv fn agent_words_target(w: AgentWords, word: str) -> Option<str> {
+    if agent_is_home(word) || agent_is_path(word) {
+        return .Some(word.clone())
+    }
+    if word.starts_with("$$") || word.starts_with("~") || w.lost {
+        return .None
+    }
+    if w.here.is_empty() {
+        return .Some(word.clone())
+    }
+    let joined: str = "${w.here}/${word}"
+    if joined.len() > AGENT_MAX_ROOT {
+        return .None
+    }
+    .Some(joined)
+}
+
+/// The directory `path` is written in.
+priv fn agent_words_parent(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    while end > 0u64 && path.byte(end - 1u64) != '/' {
+        end -= 1u64
+    }
+    path[0u64..end].clone()
+}
+
+/// Keeps `path`, the argument of `cd` or `git -C` when `dir`, within the bounds.
+priv fn agent_words_add(mut w: AgentWords, path: str, dir: bool) {
+    if w.found.contains(path) {
+        return
+    }
+    if dir {
+        if w.dirs >= AGENT_MAX_DIRS {
+            return
+        }
+        w.dirs += 1u64
+    } else {
+        if w.names >= AGENT_MAX_NAMES {
+            return
+        }
+        let parent: str = agent_words_parent(path)
+        if !w.parents.contains(parent) {
+            if w.parents.len() >= AGENT_MAX_PARENTS {
+                return
+            }
+            w.parents.push(move parent)
+        }
+        w.names += 1u64
+    }
+    w.found.push(path.clone())
+}
+
+/// Counts a `cd` or `git -C`. False, with relative words given up, at the last one read.
+priv fn agent_words_follow(mut w: AgentWords) -> bool {
+    w.followed += 1u64
+    if w.followed >= AGENT_MAX_FOLLOWED {
+        w.lost = true
+        return false
+    }
+    true
+}
+
+/// `cd word`: relative words now stand there, and it is a candidate itself.
+priv fn agent_words_cd(mut w: AgentWords, word: str) {
+    if !agent_words_follow(mut w) {
+        return
+    }
+    let tail: str = if word.starts_with(r"${HOME}") {
+        word[7u64..word.len()].clone()
+    } else if word.starts_with(r"$HOME") {
+        word[5u64..word.len()].clone()
+    } else {
+        word.clone()
+    }
+    // A variable or a substitution leads somewhere this scan cannot know.
+    let target: Option<str> = if tail.contains("$$") || tail.contains("`") {
+        .None
+    } else {
+        agent_words_target(w, word)
+    }
+    match move target {
+        .Some(path) => {
+            w.lost = false
+            agent_words_add(mut w, path, true)
+            w.here = move path
+        }
+        .None => w.lost = true,
+    }
+}
+
+priv fn agent_words_git_dir(mut w: AgentWords, word: str) {
+    if agent_words_follow(mut w) && agent_words_target(w, word) is .Some(path) {
+        agent_words_add(mut w, path, true)
+    }
+}
+
+/// An ordinary word: a candidate when it is a path, or `name=path`. URLs are not.
+priv fn agent_words_path(mut w: AgentWords, word: str) {
+    if w.path_words >= AGENT_MAX_PATH_WORDS || word.contains("://") {
+        return
+    }
+    let tail: str = word.clone()
+    if !agent_is_path(word) {
+        let eq: u64 = word.find("=") ?? word.len()
+        if eq < word.len() {
+            tail = word[(eq + 1u64)..word.len()].clone()
+        }
+        // A relative path has a `/`; a flag such as `-I../x` is not one.
+        if !agent_is_path(tail) && (tail.starts_with("-") || !tail.contains("/")) {
+            return
+        }
+    }
+    w.path_words += 1u64
+    if agent_words_target(w, tail) is .Some(path) {
+        agent_words_add(mut w, path, false)
+    }
+}
+
+priv fn agent_ends_git(word: [u8]) -> bool {
+    let n: u64 = word.len
+    n >= 3u64 && word[n - 3u64] == 'g' && word[n - 2u64] == 'i' && word[n - 1u64] == 't'
+}
+
+/// Whether a word can be a path: a `/` and something else. Slashes alone are a comment.
+priv fn agent_words_slashed(word: [u8]) -> bool {
+    let slash: bool = false
+    let other: bool = false
+    for b in word {
+        if b == '/' {
+            slash = true
+        } else {
+            other = true
+        }
+    }
+    slash && other
+}
+
+/// Whether the word can matter. Most words of a long command cannot, and are dropped before any of
+/// them is copied.
+priv fn agent_words_matters(w: AgentWords, start: bool) -> bool {
+    if w.expect != AGENT_WORD {
+        return true
+    }
+    let word: [u8] = w.word.view_of()
+    let follows: bool = w.followed < AGENT_MAX_FOLLOWED
+    if follows && (agent_ends_git(word) || (start && word.len == 2u64 && word[0u64] == 'c' && word[1u64] == 'd')) {
+        return true
+    }
+    w.path_words < AGENT_MAX_PATH_WORDS && agent_words_slashed(word)
+}
+
+priv fn agent_words_flush(mut w: AgentWords) {
+    if w.word.is_empty() {
+        return
+    }
+    let start: bool = w.at_start
+    w.at_start = false
+    if w.long {
+        w.long = false
+        w.word.clear()
+        if w.expect == AGENT_CD {
+            w.lost = true
+        }
+        w.expect = AGENT_WORD
+        return
+    }
+    if !agent_words_matters(w, start) {
+        w.word.clear()
+        return
+    }
+    let word: str = std.text.from_utf8_lossy(w.word.view_of())
+    w.word.clear()
+    if w.expect == AGENT_CD {
+        // `-P` and `--` come before the directory; `cd -` goes back to one not known here.
+        if word == "-" {
+            w.expect = AGENT_WORD
+            w.lost = true
+        } else if !word.starts_with("-") {
+            w.expect = AGENT_WORD
+            agent_words_cd(mut w, word)
+        }
+        return
+    }
+    if w.expect == AGENT_GIT_DIR {
+        w.expect = AGENT_GIT
+        agent_words_git_dir(mut w, word)
+        return
+    }
+    if w.expect == AGENT_GIT_VALUE {
+        w.expect = AGENT_GIT
+        return
+    }
+    let follows: bool = w.followed < AGENT_MAX_FOLLOWED
+    if w.expect == AGENT_GIT && word.starts_with("-") {
+        if word == "-C" {
+            w.expect = AGENT_GIT_DIR
+            return
+        }
+        if word == "-c" {
+            w.expect = AGENT_GIT_VALUE
+            return
+        }
+    } else if follows && start && word == "cd" {
+        w.expect = AGENT_CD
+        return
+    } else if follows && (word == "git" || word.ends_with("/git")) {
+        w.expect = AGENT_GIT
+    } else {
+        w.expect = AGENT_WORD
+    }
+    agent_words_path(mut w, word)
+}
+
+/// A `cd` with nothing after it goes home, unless a substitution follows.
+priv fn agent_words_bare_cd(mut w: AgentWords, next: u8) {
+    if w.expect != AGENT_CD {
+        return
+    }
+    if next == '`' || next == '(' {
+        w.lost = true
+    } else {
+        agent_words_cd(mut w, "~")
+    }
+}
+
+/// The command, or a line of it, ended. No quote spans lines here, so a stray apostrophe costs one.
+priv fn agent_words_end(mut w: AgentWords) {
+    agent_words_flush(mut w)
+    agent_words_bare_cd(mut w, '\n')
+    w.quote = 0u8
+    w.escaped = false
+    w.expect = AGENT_WORD
+    w.at_start = true
+}
+
+priv fn agent_words_keep(mut w: AgentWords, b: u8) {
+    if w.word.len() < AGENT_MAX_ROOT {
+        w.word.push_byte(b)
+    } else {
+        w.long = true
+    }
+}
+
+priv fn agent_words_push(mut w: AgentWords, b: u8) {
+    if w.names >= AGENT_MAX_NAMES && w.dirs >= AGENT_MAX_DIRS {
+        return
+    }
+    // Most bytes are above every blank, quote and separator but three.
+    if b > '>' && b != '\\' && b != '`' && b != '|' && !w.escaped {
+        agent_words_keep(mut w, b)
+        return
+    }
+    if w.escaped {
+        w.escaped = false
+        if b != '\n' {
+            agent_words_keep(mut w, b)
+        }
+    } else if b == '\\' && w.quote != '\'' {
+        w.escaped = true
+    } else if b == '\n' || b == 0u8 {
+        agent_words_end(mut w)
+    } else if w.quote != 0u8 && b == w.quote {
+        w.quote = 0u8
+    } else if b == ' ' || b == '\t' || b == '\r' || b == ';' || b == '&' || b == '|' || b == '<' || b == '>'
+        || b == '(' || b == ')' || b == '`'
+    {
+        if w.quote != 0u8 {
+            if w.group == 0u8 {
+                let dir: bool = w.expect == AGENT_CD || w.expect == AGENT_GIT_DIR
+                let path: bool = agent_words_slashed(w.word.view_of())
+                    && agent_starts_path(std.text.from_utf8_lossy(w.word.view_of()))
+                w.group = if dir || path { 1u8 } else { 2u8 }
+            }
+            if w.group == 1u8 {
+                agent_words_keep(mut w, b)
+                return
+            }
+        }
+        agent_words_flush(mut w)
+        if b == ';' || b == '&' || b == '|' || b == '(' || b == ')' || b == '`' {
+            agent_words_bare_cd(mut w, b)
+            w.expect = AGENT_WORD
+            // Inside quotes it is text, such as a commit message, not the next command.
+            if w.quote == 0u8 && b != ')' {
+                w.at_start = true
+            }
+        }
+    } else if b == '"' || b == '\'' {
+        if w.quote == 0u8 {
+            w.quote = b
+            w.group = 0u8
+        } else if w.group != 2u8 {
+            // The other quote is text, except in a quoted script, whose words lose their own.
+            agent_words_keep(mut w, b)
+        }
+    } else {
+        agent_words_keep(mut w, b)
+    }
+}
+
+/// The state of JSON escapes inside one kept string.
+@derive(Copy)
+priv struct AgentEscape {
+    priv on: bool = false,
+    /// Hex digits of `\u` still to come.
+    priv hex: u64 = 0u64,
+    priv code: u32 = 0u32,
+    /// A high surrogate waiting for its low one.
+    priv high: u32 = 0u32,
+}
+
+priv fn agent_value_raw(mut s: AgentScan, b: u8) {
+    if s.value == AGENT_COMMAND {
+        agent_words_push(mut s.command, b)
+    } else if b == 0u8 || s.word.len() >= AGENT_MAX_ROOT {
+        s.spoiled = true
+    } else {
+        s.word.push_byte(b)
+    }
+}
+
+/// `c` as UTF-8.
+priv fn agent_value_utf8(mut s: AgentScan, c: u32) {
+    if c < 0x80u32 {
+        agent_value_raw(mut s, (c & 0xFFu32).to_u8())
+        return
+    }
+    let tail: u32 = if c < 0x800u32 { 1u32 } else if c < 0x10000u32 { 2u32 } else { 3u32 }
+    let lead: u32 = if tail == 1u32 { 0xC0u32 } else if tail == 2u32 { 0xE0u32 } else { 0xF0u32 }
+    agent_value_raw(mut s, ((lead | (c >> (6u32 * tail))) & 0xFFu32).to_u8())
+    for i in 0u32..tail {
+        agent_value_raw(mut s, (0x80u32 | ((c >> (6u32 * (tail - 1u32 - i))) & 0x3Fu32)).to_u8())
+    }
+}
+
+/// A surrogate with no partner becomes U+FFFD.
+priv fn agent_value_unpaired(mut s: AgentScan) {
+    if s.esc.high != 0u32 {
+        s.esc.high = 0u32
+        agent_value_utf8(mut s, 0xFFFDu32)
+    }
+}
+
+priv fn agent_value_code(mut s: AgentScan, c: u32) {
+    if c >= 0xD800u32 && c <= 0xDBFFu32 {
+        agent_value_unpaired(mut s)
+        s.esc.high = c
+    } else if c >= 0xDC00u32 && c <= 0xDFFFu32 {
+        let high: u32 = s.esc.high
+        s.esc.high = 0u32
+        let full: u32 = if high == 0u32 { 0xFFFDu32 } else { 0x10000u32 + ((high - 0xD800u32) << 10u32) + (c - 0xDC00u32) }
+        agent_value_utf8(mut s, full)
+    } else {
+        agent_value_unpaired(mut s)
+        agent_value_utf8(mut s, c)
+    }
+}
+
+/// One byte of a kept path or command. False when it closed the string.
+priv fn agent_value_byte(mut s: AgentScan, b: u8) -> bool {
+    if s.value == AGENT_COMMAND && b != '\\' && b != '"' && !s.esc.on && s.esc.hex == 0u64 && s.esc.high == 0u32 {
+        // A command can be long: its plain bytes go straight to the word scan.
+        agent_words_push(mut s.command, b)
+    } else if s.esc.hex > 0u64 {
+        let digit: u8 = if b >= '0' && b <= '9' { b - '0' } else { (b | 32u8).wrapping_sub('a').wrapping_add(10u8) & 15u8 }
+        s.esc.code = (s.esc.code << 4u32) | digit.to_u32()
+        s.esc.hex -= 1u64
+        if s.esc.hex == 0u64 {
+            agent_value_code(mut s, s.esc.code)
+        }
+    } else if s.esc.on {
+        s.esc.on = false
+        if b == 'u' {
+            s.esc.hex = 4u64
+            s.esc.code = 0u32
+        } else {
+            agent_value_unpaired(mut s)
+            agent_value_raw(mut s, if b == 'n' { '\n' } else if b == 't' { '\t' } else if b == 'r' { '\r' } else if b == 'b' { 8u8 } else if b == 'f' { 12u8 } else { b })
+        }
+    } else if b == '\\' {
+        s.esc.on = true
+    } else if b == '"' {
+        agent_value_unpaired(mut s)
+        if s.value == AGENT_COMMAND {
+            agent_words_end(mut s.command)
+        } else if !s.spoiled {
+            let path: str = s.word.clone().into_str_lossy()
+            if s.depth == 1u64 {
+                s.cwd = move path
+            } else if s.files.len() < 4u64 {
+                s.files.push(move path)
+            }
+        }
+        return false
+    } else {
+        agent_value_unpaired(mut s)
+        agent_value_raw(mut s, b)
+    }
+    true
+}
+
+/// `raw` as an absolute, normalized path: `~` and `$HOME` are `home`, anything else is taken
+/// against `cwd`. Links are not followed. None when it cannot be known.
+priv fn agent_expand(raw: str, cwd: str, home: str) -> Option<str> {
+    if raw.starts_with("/") {
+        return .Some(std.path.normalize(raw))
+    }
+    let names: [str; 3] = ["~", r"$HOME", r"${HOME}"]
+    for name in names {
+        if raw == name || (raw.starts_with(name) && raw.byte(name.len()) == '/') {
+            if !home.starts_with("/") {
+                return .None
+            }
+            return .Some(std.path.normalize("${home}${raw[name.len()..raw.len()]}"))
+        }
+    }
+    if raw.is_empty() || raw.starts_with("$$") || raw.starts_with("~") || !cwd.starts_with("/") {
+        return .None
+    }
+    .Some(std.path.normalize("${cwd}/${raw}"))
+}
+
+/// `path`, or its deepest ancestor that is there: nothing below a missing directory can hold a
+/// `.git`, so a long path that does not exist costs a few lookups rather than one a level.
+priv fn agent_standing(path: str, mut st: std.sys.CStat) -> str needs { std.os.Libc } {
+    if std.os.lstat_code(path, mut st) == 0i32 {
+        return path.clone()
+    }
+    let cuts: Vec<u64> = Vec.new<u64>()
+    for i in 1u64..path.len() {
+        if path.byte(i) == '/' {
+            cuts.push(i)
+        }
+    }
+    let there: u64 = 0u64
+    let gone: u64 = cuts.len()
+    while there < gone {
+        let mid: u64 = (there + gone) / 2u64
+        if std.os.lstat_code(path[0u64..cuts[mid]].clone(), mut st) == 0i32 {
+            there = mid + 1u64
+        } else {
+            gone = mid
+        }
+    }
+    if there == 0u64 { "/" } else { path[0u64..cuts[there - 1u64]].clone() }
+}
+
+/// The nearest directory at or above `path` whose `.git` is a repository's. `path` is
+/// absolute and normalized, and need not exist. Nothing inside a `.git` counts.
+priv fn agent_repo_root(path: str) -> Option<str> needs { std.os.Libc } {
+    if agent_in_git(path) {
+        return .None
+    }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let root: str = agent_repo_above(agent_standing(path, mut st), mut std.Map.new())
+    if root.is_empty() { .None } else { .Some(move root) }
+}
+
+/// The repository at or above the directory `from`, which is there; empty when none. Every
+/// directory passed is noted in `seen`, so paths that share ancestors ask about each only once.
+priv fn agent_repo_above(from: str, mut seen: std.Map<str, AgentAbove>) -> str needs { std.os.Libc } {
+    let passed: Vec<str> = Vec.new<str>()
+    let at: str = from.clone()
+    let root: str = ""
+    loop {
+        if seen.get_cloned(at) is .Some(known) {
+            root = known.root.clone()
+            break
+        }
+        passed.push(at.clone())
+        // Any failure, a missing entry included, is "not here".
+        if git_marks(at) {
+            root = at.clone()
+            break
+        }
+        if at.len() <= 1u64 {
+            break
+        }
+        let slash: u64 = at.len() - 1u64
+        while slash > 0u64 && at.byte(slash) != '/' {
+            slash -= 1u64
+        }
+        at = at[0u64..std.num.max(slash, 1u64)].clone()
+    }
+    for dir in passed {
+        seen.insert(dir.clone(), AgentAbove { there: true, root: root.clone() })
+    }
+    root
+}
+
+/// What is above the names in one directory.
+priv struct AgentAbove {
+    /// The directory exists, so a name in it can hold a `.git`.
+    priv there: bool,
+    /// The repository around it; empty when none.
+    priv root: str,
+}
+
+priv fn agent_in_git(path: str) -> bool {
+    path.ends_with("/.git") || path.contains("/.git/")
+}
+
+/// [[agent_repo_root]] of `path`, what is above it shared with its siblings through `seen`: a name
+/// beside another then costs one lookup, or none where their directory is missing.
+priv fn agent_repo_root_beside(path: str, mut seen: std.Map<str, AgentAbove>) -> Option<str> needs { std.os.Libc } {
+    if agent_in_git(path) {
+        return .None
+    }
+    let parent: str = std.path.parent(path) ?? "/"
+    let above: AgentAbove = match seen.get_cloned(parent) {
+        .Some(known) => move known,
+        .None => {
+            let st: std.sys.CStat = std.sys.zero_stat()
+            let standing: str = agent_standing(parent, mut st)
+            let found: AgentAbove = AgentAbove { there: standing == parent, root: agent_repo_above(standing, mut seen) }
+            seen.insert(parent.clone(), found.clone())
+            found
+        }
+    }
+    if above.there && git_marks(path) {
+        return .Some(path.clone())
+    }
+    if above.root.is_empty() { .None } else { .Some(above.root.clone()) }
+}
+
+priv fn agent_shell_tool(tool: str) -> bool {
+    tool == "Bash" || tool == "Monitor" || tool == "PowerShell"
+}
+
+/// The repositories a scanned event names: the one it stands in first, then those worked in, in
+/// the order last named; only as many as a pane keeps are looked for. `finished` says a tool ran, so a shell command that names no other repository
+/// worked in the one it stands in.
+priv fn agent_roots(s: AgentScan, finished: bool, home: str) -> Vec<AgentRoot> needs { std.os.Libc } {
+    let shell: bool = agent_shell_tool(s.tool)
+    let named: Vec<str> = Vec.new<str>()
+    for f in s.files {
+        named.push(f.clone())
+    }
+    if shell {
+        for c in s.command.found {
+            named.push(c.clone())
+        }
+    }
+    let worked: Vec<str> = Vec.new<str>()
+    let seen: std.Map<str, AgentAbove> = std.Map.new()
+    // Last named first: past the ones a pane keeps, no path is asked about.
+    for i in 0u64..named.len() {
+        if worked.len() >= AGENT_REPOS_MAX { break }
+        let raw: str = named[named.len() - 1u64 - i].clone()
+        let .Some(path) = agent_expand(raw, s.cwd, home) else { continue }
+        let .Some(root) = agent_repo_root_beside(path, mut seen) else { continue }
+        if !worked.contains(root) {
+            worked.push(move root)
+        }
+    }
+    let out: Vec<AgentRoot> = Vec.new<AgentRoot>()
+    if s.cwd.starts_with("/") && agent_repo_root(std.path.normalize(s.cwd)) is .Some(here) && !worked.contains(here) {
+        if finished && shell && worked.is_empty() {
+            worked.push(move here)
+        } else {
+            out.push(AgentRoot { root: move here, worked: false })
+        }
+    }
+    for i in 0u64..worked.len() {
+        out.push(AgentRoot { root: worked[worked.len() - 1u64 - i].clone(), worked: true })
+    }
+    out
+}

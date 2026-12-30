@@ -1,0 +1,307 @@
+/// The Code view over several repositories (docs/M6-REPOS.md): the list's order and selection, the
+/// pace, and, on repositories the tests create, the reads, the keys and the search below a folder.
+namespace vein
+
+priv fn crt_known(list: [(str, u64)]) -> Vec<AgentRepo> {
+    let out: Vec<AgentRepo> = []
+    for i in 0u64..list.len {
+        out.push(AgentRepo { root: list[i].0.clone(), touched_ns: list[i].1 })
+    }
+    out
+}
+
+/// A scan of the repository at `root`; `folder` stands for its identity.
+priv fn crt_scan(mut c: CodeView, root: str, folder: u64, paths: [str]) {
+    let files: Vec<CodeFile> = []
+    for i in 0u64..paths.len {
+        files.push(cvt_file(paths[i], CodeKind.Modified))
+    }
+    let reply = CodeReply {
+        seq: c.seq,
+        win_id: 1u64,
+        scan: .Some(.Ok(CodeSnapshot { root: root.clone(), branch: "main", files: move files, more: 0u64, took_ns: 0u64 })),
+        path: "",
+        kind: CodeKind.Modified,
+        diff: .None,
+        took_ns: 4_000_000u64,
+        dir: root.clone(),
+        id: .Some(std.sys.FileId { dev: 1u64, low: folder }),
+    }
+    let _ = code_apply(mut c, move reply, 20u64, 1u64)
+}
+
+/// The list as text: `#name` a heading, `!why` an error, `-title` another line, `dir:path` a file,
+/// `*` before the selected one.
+priv fn crt_list(c: CodeView) -> str {
+    let out: Vec<str> = []
+    for i in 0u64..c.items.len() {
+        if c.items[i].head {
+            out.push("#${c.items[i].title}")
+        } else if c.items[i].bad {
+            out.push("!${c.repos[c.items[i].repo].name}")
+        } else if !c.items[i].is_file {
+            out.push("-${c.items[i].title}")
+        } else {
+            let f: u64 = c.items[i].file
+            out.push("${if f == c.selected { "*" } else { "" }}${c.files[f].path}")
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn crt_dirs(c: CodeView) -> str {
+    let out: Vec<str> = []
+    for i in 0u64..c.repos.len() {
+        out.push(c.repos[i].dir.clone())
+    }
+    std.text.join(out, " ")
+}
+
+test "headings, jumps, mounts and each repository's share of the idle budget" {
+    for (roots, want) in [
+        (["/h/vein", "/h/api"], ["vein", "api"]),
+        (["/h/a/api", "/h/b/api"], ["a/api", "b/api"]),
+        (["/h/x/a/api", "/h/y/a/api"], ["x/a/api", "y/a/api"]),
+        (["/", "/h/api"], ["/", "api"]),
+    ] {
+        let got: Vec<str> = code_heading_names(roots)
+        assert got[0u64] == want[0u64] && got[1u64] == want[1u64]
+    }
+
+    let owner: [u64; 6] = [0u64, 0u64, 1u64, 1u64, 1u64, 3u64]
+    // from, direction: the first file of the next or previous repository.
+    for (at, dir, want) in [
+        (0u64, 1i64, Option<u64>.Some(2u64)),
+        (4u64, 1i64, .Some(5u64)),
+        (5u64, 1i64, .None),
+        (4u64, -1i64, .Some(0u64)),
+        (5u64, -1i64, .Some(2u64)),
+        (1u64, -1i64, .None),
+    ] {
+        assert code_next_in(owner, at, dir) == want
+    }
+
+    let mounts: Vec<CodeMount> = code_mounts(
+        "1 0 0:1 / / rw - btrfs /dev/x rw\n2 1 0:2 / /home/u/nas rw,relatime shared:7 - nfs4 s:/x rw\n3 1 0:3 / /home/u/My\\040Cloud rw - fuse.rclone r: rw\n4 1 0:4 / /home/u/data rw - ext4 /dev/y rw\n",
+    )
+    for (path, far) in [
+        ("/home/u", false), ("/home/u/nas", true), ("/home/u/nas/p", true), ("/home/u/nasty", false),
+        ("/home/u/My Cloud", true), ("/home/u/data/p", false),
+    ] {
+        assert code_far(mounts.view_of(), path) == far
+    }
+
+    // Sixteen repositories of 4 ms each, quiet: the watched one every 8 s, each other one every
+    // 120 s, which together is 0.1% of a core.
+    let c: CodeView = CodeView {}
+    let known: Vec<AgentRepo> = []
+    for n in 0u64..15u64 { known.push(AgentRepo { root: "/r${n}", touched_ns: 100u64 - n }) }
+    let _ = code_follow(mut c, .None, "/r15", known.view_of(), 20u64)
+    for n in 0u64..16u64 {
+        crt_scan(mut c, "/r${n}", n, ["f"])
+        c.repos[n].pace.quiet = 9u64
+        c.repos[n].want = false
+    }
+    let s: u64 = 1_000_000_000u64
+    assert code_due_ns(c, 0u64) == 1u64 + 8u64 * s && code_due_ns(c, 1u64) == 1u64 + 120u64 * s
+    let spent: u64 = 0u64
+    for n in 0u64..16u64 { spent += 4_000_000u64 * 1_000_000u64 / (code_due_ns(c, n) - 1u64) }
+    assert spent <= 1_000u64
+    // An unwatched one waits its share at once, the watched one works up to it.
+    c.repos[1u64].pace.quiet = 0u64
+    c.repos[0u64].pace.quiet = 0u64
+    assert code_due_ns(c, 1u64) == 1u64 + 120u64 * s && code_due_ns(c, 0u64) == 1u64 + s
+    // A costly one is read rarely and does not slow the others.
+    c.repos[2u64].pace.took_ns = 2u64 * s
+    assert code_due_ns(c, 2u64) == 1u64 + 300u64 * s && code_due_ns(c, 1u64) == 1u64 + 120u64 * s
+}
+
+test "the order stays while Code is open, and every key belongs to a repository" {
+    let c: CodeView = CodeView {}
+    let _ = code_follow(mut c, .None, "/w", crt_known([("/b", 20u64), ("/a", 10u64)]).view_of(), 20u64)
+    crt_scan(mut c, "/b", 2u64, ["f", "x"])
+    crt_scan(mut c, "/a", 1u64, ["f"])
+    assert crt_list(c) == "#b -Changed *f x #a -Changed f"
+    // The same path in two repositories.
+    assert code_select(mut c, 2u64, 20u64) && c.at_dir == "/a"
+    assert code_ask_act(mut c, .Stage) is .None && c.acts[0u64].root == "/a" && c.acts[0u64].path == "f"
+    c.acts.clear()
+    assert code_ask_act(mut c, .Commit) is .None && c.acts[0u64].root == "/a"
+    c.acts.clear()
+    c.committing = false
+
+    // A new repository goes to the end; only the one worked in is read again.
+    c.repos[0u64].want = false
+    c.repos[1u64].want = false
+    let _ = code_follow(mut c, .None, "/w", crt_known([("/n", 40u64), ("/a", 30u64), ("/b", 20u64)]).view_of(), 20u64)
+    assert crt_dirs(c) == "/b /a /w /n" && !c.repos[0u64].want && c.repos[1u64].want
+    // Its files arrive and another repository's change: the selected file stays selected.
+    crt_scan(mut c, "/n", 4u64, ["g"])
+    crt_scan(mut c, "/b", 2u64, ["e", "f", "x"])
+    assert crt_list(c) == "#b -Changed e f x #a -Changed *f #n -Changed g"
+    // Opened again: last worked in first.
+    c.reopen = true
+    let _ = code_follow(mut c, .None, "/w", crt_known([("/n", 40u64), ("/a", 30u64), ("/b", 20u64)]).view_of(), 20u64)
+    assert crt_list(c) == "#n -Changed g #a -Changed *f #b -Changed e f x"
+    // A second way into one worktree is listed once; what fell off the agent's list leaves.
+    let _ = code_follow(mut c, .None, "/w", crt_known([("/link", 50u64), ("/n", 40u64), ("/a", 30u64)]).view_of(), 20u64)
+    crt_scan(mut c, "/link", 1u64, ["f"])
+    assert crt_list(c) == "#n -Changed g #a -Changed *f"
+    // Another pane starts another list; a single repository of its own needs no heading.
+    let _ = code_follow(mut c, .None, "/own", [], 20u64)
+    assert c.items.len() == 0u64 && crt_dirs(c) == "/own"
+    crt_scan(mut c, "/own", 9u64, ["f"])
+    assert crt_list(c) == "-Changed *f"
+}
+
+/// A scan asked for at `dir` that found `found`.
+priv fn crt_reply(mut c: CodeView, dir: str, move found: Result<CodeSnapshot, CodeError>) {
+    let reply = CodeReply {
+        seq: c.seq, win_id: 1u64, scan: .Some(move found), path: "", kind: CodeKind.Modified,
+        diff: .None, took_ns: 4_000_000u64, dir: dir.clone(), id: .None,
+    }
+    let _ = code_apply(mut c, move reply, 20u64, 1u64)
+}
+
+test "a selected repository that goes, or becomes another, leaves nothing selected" {
+    let c: CodeView = CodeView {}
+    let _ = code_follow(mut c, .None, "/o/in", crt_known([("/o/w", 1u64)]).view_of(), 20u64)
+    crt_scan(mut c, "/o/w", 1u64, ["a"])
+    crt_scan(mut c, "/o/in", 2u64, ["f"])
+    assert crt_list(c) == "#w -Changed *a #in -Changed f"
+
+    // The agent's repository goes: no other file comes under the cursor, and no key acts.
+    crt_reply(mut c, "/o/w", .Err(.NoRepository))
+    assert crt_list(c) == "-Changed f" && c.selected == CODE_NO_FILE && code_header_repo(c) is .None
+    assert code_ask_act(mut c, .Stage) is .Some(_) && code_ask_act(mut c, .Commit) is .Some(_) && c.acts.is_empty()
+    assert code_select(mut c, 0u64, 20u64) && code_ask_act(mut c, .Stage) is .None
+
+    // The root around the pane's own directory becomes another, with a key still waiting for it.
+    let files: Vec<CodeFile> = [cvt_file("in/f", CodeKind.Modified), cvt_file("f", CodeKind.Modified)]
+    crt_reply(mut c, "/o/in", .Ok(CodeSnapshot { root: "/o", branch: "main", files: move files, more: 0u64, took_ns: 0u64 }))
+    assert c.selected == CODE_NO_FILE && c.acts.len() == 1u64 && c.acts[0u64].gone && c.diff.len() == 0u64
+}
+
+test "a repository that becomes clean leaves nothing selected, except where it is the only one" {
+    let c: CodeView = CodeView {}
+    let _ = code_follow(mut c, .None, "/w", crt_known([("/a", 3u64), ("/b", 2u64), ("/d", 1u64)]).view_of(), 20u64)
+    crt_scan(mut c, "/a", 1u64, ["a1", "a2"])
+    crt_scan(mut c, "/b", 2u64, ["b1", "b2"])
+    crt_scan(mut c, "/d", 3u64, ["d1", "d2"])
+
+    // Committed, by the agent or by `c`: `j` and `k` go to either side of where it was, `]` and `[`
+    // to the repositories there.
+    assert code_select(mut c, 3u64, 20u64)
+    crt_scan(mut c, "/b", 2u64, [])
+    assert c.selected == CODE_NO_FILE && c.files.len() == 4u64 && code_ask_act(mut c, .Commit) is .Some(_)
+    assert code_from_none(c, 1i64, false) == .Some(2u64) && code_from_none(c, -1i64, false) == .Some(1u64)
+    assert code_from_none(c, 1i64, true) == .Some(2u64) && code_from_none(c, -1i64, true) == .Some(0u64)
+    // It gets changes again: still nothing, with others to choose from, and `j` goes into it.
+    crt_scan(mut c, "/b", 2u64, ["b3"])
+    assert c.selected == CODE_NO_FILE && code_from_none(c, 1i64, false) == .Some(2u64) && c.files[2u64].path == "b3"
+    // Within one repository the selection keeps its place.
+    assert code_select(mut c, 0u64, 20u64)
+    crt_scan(mut c, "/a", 1u64, ["a2"])
+    assert c.selected == 0u64 && c.files[0u64].path == "a2"
+
+    // The only one: `c` is still its own, and its next change is selected.
+    let one: CodeView = CodeView {}
+    let _ = code_follow(mut one, .None, "/r", [], 20u64)
+    crt_scan(mut one, "/r", 1u64, ["f", "g"])
+    assert code_select(mut one, 1u64, 20u64)
+    crt_scan(mut one, "/r", 1u64, [])
+    assert code_header_repo(one) == .Some(0u64) && code_ask_act(mut one, .Stage) is .None
+    assert code_ask_act(mut one, .Commit) is .None && one.acts.len() == 1u64
+    crt_scan(mut one, "/r", 1u64, ["h"])
+    assert one.selected == 0u64
+}
+
+test "a repository found below and then named stays where it is, and is not called found" {
+    let c: CodeView = CodeView {}
+    let _ = code_follow(mut c, .None, "/w", [], 20u64)
+    code_add_found(mut c, ["/w/a", "/w/b"])
+    crt_scan(mut c, "/w/a", 1u64, ["f"])
+    crt_scan(mut c, "/w/b", 2u64, ["g"])
+    assert crt_list(c) == "-Found below this folder #a -Changed *f #b -Changed g"
+    // The line is left blank, so that none moves; a new repository goes to the end.
+    let _ = code_follow(mut c, .None, "/w", crt_known([("/n", 2u64), ("/w/b", 1u64)]).view_of(), 20u64)
+    crt_scan(mut c, "/n", 3u64, ["h"])
+    assert crt_list(c) == "- #a -Changed *f #b -Changed g #n -Changed h"
+    // Opened again, the list is sorted again and the line says what is under it.
+    c.reopen = true
+    let _ = code_follow(mut c, .None, "/w", crt_known([("/n", 2u64), ("/w/b", 1u64)]).view_of(), 20u64)
+    assert crt_list(c) == "#n -Changed h #b -Changed g -Found below this folder #a -Changed *f"
+}
+
+/// Runs every read the view asks for.
+priv fn crt_drain(mut c: CodeView, cwd: str, env: [(str, str)])
+    needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process }
+{
+    for _ in 0u64..60u64 {
+        let .Some(job) = code_next_job(mut c, 1u64, cwd, false, 1u64) else { return }
+        if job.act is .Some(_) {
+            for pair in env { job.env.push((pair.0.clone(), pair.1.clone())) }
+        }
+        let _ = code_apply(mut c, code_run_job(move job), 20u64, 1u64)
+    }
+    // Something keeps asking to be read.
+    assert false
+}
+
+test "repositories on disk: the search below a folder, reads that fail alone, and keys" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-repos")?
+        let dir: str = tmp.path()
+        defer tmp.close()?
+        let p: str = "${dir}/p"
+        let make: str = "mkdir -p p; cd p; r() { git init -q -b main \"$$1\"; (cd \"$$1\"; echo 1 > f; git add f; git commit -qm x; echo 2 >> f); }; r a; r b; r deep/c; r .hidden/h; r x/y/z; r bad; r gone; r clean; (cd clean; git checkout -q f); git -C a worktree add -q ../wt; mkdir plain; ln -s a link; ln -s ../b plain/b; printf junk > bad/.git/index; mv gone/.git gone/git"
+        assert codet_sh(dir, make)
+        let env: Vec<(str, str)> = cact_env(dir)
+
+        let below: Vec<str> = code_search_below(p)
+        below.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+        assert std.text.join(below, " ").replace("${p}/", "") == "a b bad clean deep/c wt"
+
+        // Nothing known: the changed ones below the folder, and the one that cannot be read.
+        let c: CodeView = CodeView {}
+        let _ = code_follow(mut c, .None, p, [], 20u64)
+        crt_drain(mut c, p, env.view_of())
+        let found: str = crt_list(c)
+        if !found.starts_with("-Found below this folder ") { dbg(found.clone()) }
+        assert found.starts_with("-Found below this folder ") && found.contains("#c") && found.contains("!bad")
+        assert !found.contains("#clean") && !found.contains("#wt") && !found.contains("#h") && c.files.len() == 3u64
+
+        // What an agent named: a way in through a link, listed once under the real name, a root that is gone, a clean one.
+        let known: Vec<AgentRepo> = crt_known([
+            ("${p}/link", 50u64), ("${p}/a", 40u64), ("${p}/b", 30u64), ("${p}/gone", 20u64),
+            ("${p}/bad", 10u64), ("${p}/clean", 5u64),
+        ])
+        let _ = code_follow(mut c, .None, "${p}/plain", known.view_of(), 20u64)
+        crt_drain(mut c, "${p}/plain", env.view_of())
+        let listed: str = crt_list(c)
+        if listed != "#a -Changed *f #b -Changed f #bad !bad" { dbg(listed.clone()) }
+        assert listed == "#a -Changed *f #b -Changed f #bad !bad"
+
+        // `s` in the second repository leaves the first one alone, then `c` commits the second.
+        assert code_select(mut c, 1u64, 20u64)
+        assert code_ask_act(mut c, .Stage) is .None
+        crt_drain(mut c, "${p}/plain", env.view_of())
+        assert codet_sh(p, "test \"$$(git -C b diff --cached --name-only)\" = f; test -z \"$$(git -C a diff --cached --name-only)\"")
+        assert crt_list(c) == "#a -Changed f #b -Changed *f #bad !bad"
+        assert code_ask_act(mut c, .Commit) is .None
+        let .Some(job) = code_next_job(mut c, 1u64, "${p}/plain", false, 1u64) else { assert false; return }
+        for pair in env { job.env.push((pair.0.clone(), pair.1.clone())) }
+        let reply: CodeReply = code_run_job(move job)
+        assert reply.edit is .Some(.Ok(start)) && start.root == "${p}/b"
+
+        // A repository that goes away leaves without an error.
+        c.busy = false
+        c.committing = false
+        assert codet_sh(p, "mv b/.git b/git")
+        let again: Vec<AgentRepo> = crt_known([("${p}/link", 50u64), ("${p}/b", 60u64), ("${p}/bad", 10u64)])
+        let _ = code_follow(mut c, .None, "${p}/plain", again.view_of(), 20u64)
+        crt_drain(mut c, "${p}/plain", env.view_of())
+        // The selected file was of the one that went: no file of another takes its place.
+        assert crt_list(c) == "#a -Changed f #bad !bad" && c.selected == CODE_NO_FILE
+    }
+}

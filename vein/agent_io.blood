@@ -8,8 +8,8 @@ priv const AGENT_READ_NS: u64 = 1_000_000_000u64
 /// The longest key or value the scan keeps.
 priv const AGENT_MAX_WORD: u64 = 128u64
 
-/// A streaming scan of one JSON object that keeps five fields and nothing else: hook input is
-/// untrusted and can be megabytes.
+/// A streaming scan of one JSON object that keeps a few fields and nothing else: hook input is
+/// untrusted and can be megabytes. What it keeps is bounded: a command is read word by word.
 priv struct AgentScan {
     priv depth: u64 = 0u64,
     /// Bit `d` set: the container at depth `d` (below 64) is an object.
@@ -29,10 +29,38 @@ priv struct AgentScan {
     priv notification: str = "",
     /// A background task other than a shell or a monitor is in flight.
     priv busy: bool = false,
+    /// Read `tool_input` too: the hook is of a finished tool.
+    priv tool_paths: bool = false,
+    /// The last key at depth 2.
+    priv sub_key: str = "",
+    /// What the open string is kept for, and its escapes when it is a path or a command.
+    priv value: u8 = 0u8,
+    priv esc: AgentEscape = AgentEscape {},
+    priv cwd: str = "",
+    /// `tool_input`'s `file_path` and `notebook_path`.
+    priv files: Vec<str> = [],
+    priv command: AgentWords,
 }
 
 priv fn agent_scan_new() -> AgentScan {
-    AgentScan { word: std.bytes.Bytes.new() }
+    AgentScan { word: std.bytes.Bytes.new(), command: agent_words_new() }
+}
+
+/// What to keep the string that opens here for. Only the top-level `cwd` and `tool_input` count.
+priv fn agent_scan_value(s: AgentScan) -> u8 {
+    if s.want_key {
+        AGENT_SHORT
+    } else if s.depth == 1u64 && s.key == "cwd" {
+        AGENT_PATH
+    } else if !s.tool_paths || s.depth != 2u64 || s.key != "tool_input" || (s.objects & 4u64) == 0u64 {
+        AGENT_SHORT
+    } else if s.sub_key == "file_path" || s.sub_key == "notebook_path" {
+        AGENT_PATH
+    } else if s.sub_key == "command" {
+        AGENT_COMMAND
+    } else {
+        AGENT_SHORT
+    }
 }
 
 priv fn agent_scan_string_end(mut s: AgentScan) {
@@ -40,6 +68,8 @@ priv fn agent_scan_string_end(mut s: AgentScan) {
     if s.want_key {
         if s.depth == 1u64 {
             s.key = move word
+        } else if s.depth == 2u64 {
+            s.sub_key = move word
         } else if s.depth == 3u64 {
             s.task_key = move word
         }
@@ -61,9 +91,14 @@ priv fn agent_scan_string_end(mut s: AgentScan) {
 }
 
 priv fn agent_scan(mut s: AgentScan, chunk: [u8]) {
-    for b in chunk {
+    let next: u64 = 0u64
+    while next < chunk.len {
+        let b: u8 = chunk[next]
+        next += 1u64
         if s.in_string {
-            if s.escaped {
+            if s.value != AGENT_SHORT {
+                s.in_string = agent_value_byte(mut s, b)
+            } else if s.escaped {
                 s.escaped = false
             } else if b == '\\' {
                 s.escaped = true
@@ -71,15 +106,18 @@ priv fn agent_scan(mut s: AgentScan, chunk: [u8]) {
             } else if b == '"' {
                 s.in_string = false
                 agent_scan_string_end(mut s)
-            } else if s.word.len() < AGENT_MAX_WORD {
+            } else if !s.spoiled && s.word.len() < AGENT_MAX_WORD {
                 s.word.push_byte(b)
             } else {
+                // Nothing more of this string is kept: jump to what can end it.
                 s.spoiled = true
+                next = std.bytes.find_byte2(chunk, next, chunk.len, '"', '\\')
             }
         } else if b == '"' {
             s.in_string = true
             s.spoiled = false
             s.word.clear()
+            s.value = agent_scan_value(s)
         } else if b == '{' || b == '[' {
             s.depth += 1u64
             if s.depth < 64u64 {
@@ -87,6 +125,9 @@ priv fn agent_scan(mut s: AgentScan, chunk: [u8]) {
                 s.objects = if b == '{' { s.objects | bit } else { s.objects & (0xFFFF_FFFF_FFFF_FFFFu64 ^ bit) }
             }
             s.want_key = b == '{'
+            if s.depth == 2u64 {
+                s.sub_key = ""
+            }
         } else if b == '}' || b == ']' {
             s.depth = s.depth.saturating_sub(1u64)
             s.want_key = false
@@ -135,11 +176,24 @@ priv fn agent_read_input(mut scan: AgentScan) -> bool needs { std.sys.Poll, std.
     }
 }
 
+/// The repository around `--repo PATH`, a relative one taken against the current directory.
+priv fn agent_repo_arg(path: str, home: str) -> Option<str> needs { std.sys.FsSys, std.os.Libc } {
+    if path.is_empty() {
+        return .None
+    }
+    let here: str = ""
+    if !path.starts_with("/") {
+        here = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => return .None }
+    }
+    let .Some(full) = agent_expand(path, here, home) else { return .None }
+    agent_repo_root(full)
+}
+
 /// Where a `--agent-event` command line says to send what.
-priv fn agent_event_from_args(words: [str], mut scan: AgentScan, at_ns: u64) -> Option<VsAgentEvent>
-    needs { std.sys.Poll, std.sys.Clock, std.os.Libc }
+priv fn agent_event_from_args(words: [str], mut scan: AgentScan, at_ns: u64, home: str) -> Option<VsAgentEvent>
+    needs { std.sys.Poll, std.sys.Clock, std.sys.FsSys, std.os.Libc }
 {
-    // words: --agent-event AGENT (EVENT | --state STATE [--session ID])
+    // words: --agent-event AGENT (EVENT | --state STATE [--session ID] [--repo PATH]...)
     if words.len < 3u64 {
         return .None
     }
@@ -149,6 +203,7 @@ priv fn agent_event_from_args(words: [str], mut scan: AgentScan, at_ns: u64) -> 
     let end: bool = false
     let cue: AgentCue = AgentCue.Plain
     let asker: u64 = 0u64
+    let repos: Vec<AgentRoot> = Vec.new<AgentRoot>()
     if words[2u64] == "--state" {
         if words.len < 4u64 {
             return .None
@@ -156,11 +211,23 @@ priv fn agent_event_from_args(words: [str], mut scan: AgentScan, at_ns: u64) -> 
         let .Some(named) = agent_state_from_name(words[3u64]) else { return .None }
         state = named
         end = named == .Off
-        if words.len >= 6u64 && words[4u64] == "--session" {
-            session = words[5u64].clone()
+        let at: u64 = 4u64
+        while at + 1u64 < words.len {
+            if words[at] == "--session" {
+                session = words[at + 1u64].clone()
+                at += 1u64
+            } else if words[at] == "--repo" {
+                if !end && agent_repo_arg(words[at + 1u64], home) is .Some(root) {
+                    repos.push(AgentRoot { root: move root, worked: true })
+                }
+                at += 1u64
+            }
+            at += 1u64
         }
     } else {
         let event: str = words[2u64].clone()
+        let finished: bool = event == "PostToolUse" || event == "PostToolUseFailure"
+        scan.tool_paths = finished
         if !agent_read_input(mut scan) {
             return .None
         }
@@ -173,26 +240,32 @@ priv fn agent_event_from_args(words: [str], mut scan: AgentScan, at_ns: u64) -> 
             asker = agent_asker(scan.agent_id, scan.tool)
         }
         session = scan.session.clone()
+        if !end {
+            repos = agent_roots(scan, finished, home)
+        }
     }
     let owner: str = "${agent}:${session}"
     if owner.len() > VS_MAX_OWNER {
         return .None
     }
-    .Some(VsAgentEvent { token: "", at_ns, state, end, owner, cue, asker })
+    .Some(VsAgentEvent { token: "", at_ns, state, end, owner, cue, asker, repos })
 }
 
 /// The hook command. It prints nothing and always succeeds: a hook's output can reach the model
 /// and its failure the user. Outside Vein it does nothing.
-priv fn bt_agent_hook(words: [str]) needs { std.sys.Env, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+priv fn bt_agent_hook(words: [str])
+    needs { std.sys.Env, std.sys.Poll, std.sys.Clock, std.sys.FsSys, std.os.Libc }
+{
     let at_ns: u64 = std.sys.Clock.now()
     let .Some(socket) = std.sys.Env.var_non_empty("VEIN_AGENT_SOCKET") else { return }
     let .Some(token) = std.sys.Env.var_non_empty("VEIN_PANE") else { return }
     let scan: AgentScan = agent_scan_new()
-    let .Some(event) = agent_event_from_args(words, mut scan, at_ns) else { return }
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? ""
+    let .Some(event) = agent_event_from_args(words, mut scan, at_ns, home) else { return }
     event.token = move token
     let .Some(fd) = vs_connect_path(socket) else { return }
     let frame: std.bytes.Bytes = vs_encode_agent(event)
-    if frame.len() <= 4u64 + VS_MAX_AGENT {
+    if frame.len() <= 4u64 + VS_MAX_AGENT_REPOS {
         let _ = vs_send(fd, frame.view_of())
     }
     vs_close_fd(fd)
@@ -377,7 +450,8 @@ priv fn bt_agent_event(mut app: BtApp, ev: VsAgentEvent) {
     for wi in 0u64..app.wins.len() {
         for pi in 0u64..app.wins[wi].model.panes.len() {
             if app.wins[wi].model.panes[pi].agent_token == ev.token {
-                if agent_apply(mut app.wins[wi].model.panes[pi].agent, ev.owner, ev.state, ev.end, ev.at_ns, ev.cue, ev.asker) {
+                let named: bool = agent_repos_note(mut app.wins[wi].model.panes[pi].agent, ev.owner, ev.end, ev.at_ns, ev.repos.view_of())
+                if agent_apply(mut app.wins[wi].model.panes[pi].agent, ev.owner, ev.state, ev.end, ev.at_ns, ev.cue, ev.asker) || named {
                     app.wins[wi].model.dirty = true
                 }
                 return

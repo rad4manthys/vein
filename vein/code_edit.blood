@@ -18,6 +18,9 @@ priv struct CodeEditorRun {
     label: str,
     name: str,
     started_ns: u64,
+    commit: bool = false,
+    /// The repository it was opened in.
+    root: str = "",
 }
 
 /// What it takes to start an editor on a file that passed its checks.
@@ -29,6 +32,8 @@ priv struct CodeEditStart {
     path: str,
     kind: CodeKind,
     label: str,
+    /// `git commit` rather than an editor on a file.
+    commit: bool = false,
 }
 
 // ---- which editor and how ----
@@ -85,17 +90,23 @@ priv fn code_abs_path(path: str) -> str {
 
 priv fn code_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
 
-/// The first of [[CODE_EDITORS]] that is an executable file in an absolute entry of `path`.
+/// `name` as an executable file in the first absolute entry of `path` that has it.
+priv fn code_find_program(path: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let full: str = std.path.join(dir, name)
+        let .Some(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))).ok() else { continue }
+        if st.kind is std.sys.FileKind.File && (st.mode & 0o111u16) != 0u16 {
+            return .Some(full)
+        }
+    }
+    .None
+}
+
+/// The first of [[CODE_EDITORS]] that `path` has.
 priv fn code_find_editor(path: str) -> Option<str> needs { std.sys.Fs } {
     for name in CODE_EDITORS {
-        for dir in path.split(":") {
-            if !dir.starts_with("/") { continue }
-            let full: str = std.path.join(dir, name)
-            let .Some(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))).ok() else { continue }
-            if st.kind is std.sys.FileKind.File && (st.mode & 0o111u16) != 0u16 {
-                return .Some(full)
-            }
-        }
+        if code_find_program(path, name) is .Some(found) { return .Some(found) }
     }
     .None
 }
@@ -134,6 +145,9 @@ priv fn code_edit_start(
 ) -> Result<CodeEditStart, str> needs { std.sys.Fs, std.os.Libc } {
     if !root.starts_with("/") {
         return .Err("Cannot edit: the repository has no absolute path")
+    }
+    if file.odd {
+        return .Err("Cannot edit ${file.label}: its name is not valid UTF-8")
     }
     if code_check_edit(root, file.path) is .Some(why) {
         return .Err("Cannot edit ${file.label}: ${why}")
@@ -234,6 +248,12 @@ priv fn code_spawn_editor(
     for name in BT_AGENT_ENV_NAMES {
         unset.push(name.clone())
     }
+    // The commit is of the repository shown. Its hooks see paths as they would in a shell.
+    if start.commit {
+        for name in CODE_GIT_UNSET {
+            unset.push(name.clone())
+        }
+    }
     try {
         .Ok(ui.terminal.LocalSession.spawn_in_env(
             "/bin/sh", start.argv.view_of(), start.root, size, env, extra.view_of(), .None, move unset,
@@ -330,6 +350,8 @@ priv fn bt_code_open_editor(
         label: start.label.clone(),
         name: start.name.clone(),
         started_ns: now_ns,
+        commit: start.commit,
+        root: start.root.clone(),
     })
     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
 }
@@ -369,6 +391,10 @@ priv fn bt_code_demo_editor(mut app: BtApp, win_id: u64, now_ns: u64) needs { ui
         label: file.label.clone(),
         name: "vim",
         started_ns: now_ns,
+        root: match code_watched(app.wins[wi].model.code[0u64]) {
+            .Some(r) => app.wins[wi].model.code[0u64].repos[r].root.clone(),
+            .None => "",
+        },
     })
 }
 
@@ -378,9 +404,12 @@ priv fn bt_code_editor_exited(
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let .Some(run) = app.wins[wi].model.code[0u64].editor else { return }
-    let toast: str = code_editor_toast(run.name, status, text, dm_elapsed_ns(run.started_ns, now_ns))
+    // A failed commit has shown why in the pane and waited there.
+    let toast: str = if run.commit { "" } else {
+        code_editor_toast(run.name, status, text, dm_elapsed_ns(run.started_ns, now_ns))
+    }
     let rows: u64 = code_layout_of(app.wins[wi].model).list_rows
-    if code_find_file(app.wins[wi].model.code[0u64].files.view_of(), run.path, run.kind) is .Some(at) {
+    if !run.commit && code_find_in(app.wins[wi].model.code[0u64], run.root, run.path, run.kind) is .Some(at) {
         let _ = code_select(mut app.wins[wi].model.code[0u64], at, rows)
     }
     app.wins[wi].model.code[0u64].editor = .None
@@ -444,14 +473,12 @@ priv fn bt_code_editor_event(
         && code_file_at(app.wins[wi].model.code[0u64], l, px, py) is .Some(file)
     {
         let other: bool = match app.wins[wi].model.code[0u64].editor {
-            .Some(run) => {
-                let f = app.wins[wi].model.code[0u64].files.view_of()
-                !(f[file].path == run.path && f[file].kind == run.kind)
-            }
+            .Some(run) => code_find_in(app.wins[wi].model.code[0u64], run.root, run.path, run.kind) != .Some(file),
             .None => false,
         }
         if other {
-            bt_set_toast(mut app, win_id, CODE_CLOSE_EDITOR_TOAST, now_ns)
+            let commit: bool = app.wins[wi].model.code[0u64].editor is .Some(run) && run.commit
+            bt_set_toast(mut app, win_id, if commit { "Finish the commit first" } else { CODE_CLOSE_EDITOR_TOAST }, now_ns)
         }
     }
     true

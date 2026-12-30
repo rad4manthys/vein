@@ -26,6 +26,10 @@ priv struct CodeRender {
     /// The first terminal line of each run of added and removed rows.
     changes: Vec<u32>,
     lines: u64,
+    /// For each terminal line of a row, the byte of the row's text it starts with.
+    line_from: Vec<u32>,
+    /// Columns left of a row's text.
+    gutter: u64,
 }
 
 priv fn code_mix(a: vt.Rgb, b: vt.Rgb, t: f32) -> vt.Rgb {
@@ -198,6 +202,7 @@ priv fn code_render(diff: CodeDiff, cols: u64, colors: CodeColors) -> CodeRender
     out.push_str("\x1b[0m\x1b[?7l\x1b[?25l\x1b[H\x1b[2J\x1b[3J")
     let row_line: Vec<u32> = Vec.new<u32>()
     let changes: Vec<u32> = Vec.new<u32>()
+    let line_from: Vec<u32> = Vec.new<u32>()
     let lines: u64 = 0u64
     let in_change: bool = false
     let spans: [syntax.Span] = diff.spans.view_of()
@@ -211,6 +216,7 @@ priv fn code_render(diff: CodeDiff, cols: u64, colors: CodeColors) -> CodeRender
         }
         in_change = changed
         row_line.push(lines.to_u32())
+        line_from.push(0u32)
         if lines > 0u64 { out.push_str("\r\n") }
         lines += 1u64
         code_push_ground(mut out, kind, colors)
@@ -241,6 +247,7 @@ priv fn code_render(diff: CodeDiff, cols: u64, colors: CodeColors) -> CodeRender
                 if kind is .Hunk | .Note { break }
                 if lines >= CODE_MAX_LINES { break }
                 out.push_str("\x1b[0m\r\n")
+                line_from.push(at.to_u32())
                 lines += 1u64
                 code_push_ground(mut out, kind, colors)
                 out.push_str("\x1b[K")
@@ -267,7 +274,7 @@ priv fn code_render(diff: CodeDiff, cols: u64, colors: CodeColors) -> CodeRender
         out.push_str("\r\n\x1b[3m  diff cut here: too many rows\x1b[0m")
         lines += 1u64
     }
-    CodeRender { bytes: move out, row_line: move row_line, changes: move changes, lines }
+    CodeRender { bytes: move out, row_line: move row_line, changes: move changes, lines, line_from: move line_from, gutter }
 }
 
 priv fn code_utf8_len(c: u32) -> u64 {
@@ -280,7 +287,72 @@ priv fn code_row_at(row_line: [u32], line: u64) -> u64 {
     if after == 0u64 { 0u64 } else { after - 1u64 }
 }
 
-/// Whether two diffs draw the same, so a rescan that changed nothing leaves the pane alone.
+/// The cells of a selection, inclusive, in terminal lines and columns. `block`: a rectangle.
+@derive(Copy)
+priv struct CodeCells {
+    top: u64,
+    left: u64,
+    bottom: u64,
+    right: u64,
+    block: bool,
+}
+
+/// The file text under `cells` of a pane `cols` wide: without the gutter and signs, the lines of a
+/// wrapped row joined, hunk headers and notes left out. A tab comes back as itself when its first
+/// cell is selected; its other cells add nothing.
+priv fn code_copy_text(
+    rows: [CodeRow], row_line: [u32], line_from: [u32], gutter: u64, cells: CodeCells, cols: u64,
+) -> str {
+    let out: str = ""
+    let last_row: Option<u64> = .None
+    let lines: u64 = line_from.len
+    for line in cells.top..std.num.min(cells.bottom + 1u64, lines) {
+        let row: u64 = code_row_at(row_line, line)
+        if row >= rows.len || rows[row].kind is .Hunk | .Note { continue }
+        let first: u64 = if cells.block || line == cells.top { cells.left } else { 0u64 }
+        let last: u64 = if cells.block || line == cells.bottom { cells.right } else { cols.saturating_sub(1u64) }
+        // Only the gutter of this line is selected.
+        if last < gutter { continue }
+        let text: str = rows[row].text
+        let from: u64 = line_from[line].to_u64()
+        let to: u64 = if line + 1u64 < lines && code_row_at(row_line, line + 1u64) == row {
+            line_from[line + 1u64].to_u64()
+        } else {
+            text.len()
+        }
+        if last_row != .Some(row) && last_row is .Some(_) { out.push("\n") }
+        last_row = .Some(row)
+        let col: u64 = gutter
+        let taken: bool = false
+        let at: u64 = from
+        let tab: u64 = 0u64
+        let tabs: u64 = rows[row].tabs.len()
+        for c in text[from..to].chars() {
+            while tab < tabs && code_tab_end(rows[row].tabs[tab]) <= at { tab += 1u64 }
+            let in_tab: bool = tab < tabs && rows[row].tabs[tab].at.to_u64() <= at
+            let wide: u64 = ui.tokens.scalar_width(code_safe_char(c))
+            if wide > 0u64 {
+                taken = col <= last && col + wide > first
+                col += wide
+            }
+            if taken {
+                if !in_tab {
+                    out.push(std.text.from_scalar(c))
+                } else if rows[row].tabs[tab].at.to_u64() == at {
+                    out.push("\t")
+                }
+            }
+            at += code_utf8_len(c)
+        }
+    }
+    out
+}
+
+priv fn code_tab_end(tab: CodeTab) -> u64 {
+    tab.at.to_u64() + tab.wide.to_u64()
+}
+
+/// Whether two diffs draw and copy the same, so a rescan that changed nothing leaves the pane alone.
 priv fn code_diff_eq(a: CodeDiff, b: CodeDiff) -> bool {
     if a.path != b.path || a.rows.len() != b.rows.len() || a.spans.len() != b.spans.len() {
         return false
@@ -288,8 +360,12 @@ priv fn code_diff_eq(a: CodeDiff, b: CodeDiff) -> bool {
     for i in 0u64..a.rows.len() {
         if !(a.rows[i].kind == b.rows[i].kind) || a.rows[i].old_no != b.rows[i].old_no
             || a.rows[i].new_no != b.rows[i].new_no || a.rows[i].text != b.rows[i].text
+            || a.rows[i].tabs.len() != b.rows[i].tabs.len()
         {
             return false
+        }
+        for k in 0u64..a.rows[i].tabs.len() {
+            if a.rows[i].tabs[k] != b.rows[i].tabs[k] { return false }
         }
     }
     true

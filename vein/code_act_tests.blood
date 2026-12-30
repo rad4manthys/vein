@@ -1,0 +1,496 @@
+/// `s`, `u`, `c` and copying from the diff (docs/M5-REVIEW.md), on repositories the tests create
+/// with their own `HOME` and no global or system configuration. What Vein does to the index and
+/// the files is compared with what the same `git` command does in a second copy.
+namespace vein
+
+priv fn cact_env(home: str) -> Vec<(str, str)> {
+    [
+        ("PATH", "/usr/bin:/bin"), ("HOME", home.clone()), ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"),
+        ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t"),
+    ]
+}
+
+/// Runs `s` or `u` on the entry of `root` with this path and kind.
+priv fn cact_act(root: str, path: str, kind: CodeKind, op: CodeOp, env: [(str, str)]) -> str
+    needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process }
+{
+    let snap: CodeSnapshot = codet_scan(root)
+    for f in snap.files {
+        if f.path == path && f.kind == kind {
+            assert code_refusal(op, f.kind, f.staged, f.unstaged) is .None
+            return code_run_act(CodeAct { op, root: snap.root.clone(), path: path.clone(), kind }, env)
+        }
+    }
+    dbg(codet_list(snap))
+    "the file is not listed"
+}
+
+/// Index, status, file contents and modes, and link targets of two repositories.
+priv const CACT_SAME: str = r##"state() {
+    cd "$1"
+    git ls-files -s -z | od -c
+    git status --porcelain=v1 -uall -z | od -c
+    find . -name .git -prune -o -type f -printf '%m %p ' -exec cksum {} \; | sort
+    find . -name .git -prune -o -type l -printf '%p %l\n' | sort
+}
+if [ "$(state "a/$0")" != "$(state "b/$0")" ]; then
+    (state "a/$0") >&2; echo ---- >&2; (state "b/$0") >&2; exit 1
+fi"##
+
+test "a failed commit throws away what was typed before it asks for a key" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-act")?
+        let dir: str = tmp.path()
+        defer tmp.close()?
+        // `stty`, `dd`, `tty` and `git` only say they ran, in the file the script's own words go to.
+        let fakes: str = "for n in stty dd tty; do printf '#!/bin/sh\necho %s \"$$*\" >> \"$$LOG\"\n' $$n > $$n; done; printf '#!/bin/sh\nexit 1\n' > git; chmod +x stty dd tty git"
+        assert codet_sh(dir, fakes)
+        std.sys.Fs.write("${dir}/commit.sh", std.bytes.of_str(CODE_COMMIT_SH))?
+        assert codet_sh(dir, "export LOG=$$PWD/log; PATH=$$PWD:/usr/bin:/bin sh commit.sh $$PWD/git / >> log || rc=$$?; test $$rc -eq 1")
+        let log: str = std.sys.Fs.read_text("${dir}/log")?
+        let words: Vec<str> = ["stty -icanon", "dd bs=4096", "stty min 1", "Commit failed", "dd bs=1 "]
+        let after: u64 = 0u64
+        for w in words {
+            let at: u64 = log.find(w) ?? CODE_NO_FILE
+            assert at != CODE_NO_FILE && at >= after
+            after = at + 1u64
+        }
+    }
+}
+
+test "s and u leave the index and the files as the same git command does" {
+    provide { std.sys.Host, std.os.Libc } {
+        // A repository with a commit, one without, a linked worktree, a submodule, and one opened
+        // through a symlink.
+        let firsts: [str; 5] = [
+            "git init -q -b main .; printf 'one\\n' > a; printf 'x\\n' > x; git add -A; git commit -qm x; ",
+            "git init -q -b main .; ",
+            "git init -q -b main main; cd main; echo 1 > a; git add a; git commit -qm x; git worktree add -q ../wt; cd ../wt; ",
+            "git init -q -b main lib; cd lib; echo 1 > a; git add a; git commit -qm x; cd ..; git init -q -b main top; cd top; git -c protocol.file.allow=always submodule add -q ../lib sub; git commit -qm s; cd sub; ",
+            "git init -q -b main real; ln -s real link; cd real; echo 1 > a; git add a; git commit -qm x; ",
+        ]
+        let base: u64 = 0u64
+        let new: u64 = 1u64
+        let tree: u64 = 2u64
+        let module: u64 = 3u64
+        let linked: u64 = 4u64
+        // what comes before, the change, where the repository is, the entry, the key, git itself.
+        for (first, change, sub, path, kind, op, same) in [
+            (base, "echo 2 >> a", ".", "a", CodeKind.Modified, CodeOp.Stage, "git add -A -- a"),
+            (base, "echo 2 > new", ".", "new", CodeKind.Untracked, CodeOp.Stage, "git add -A -- new"),
+            (base, "rm a", ".", "a", CodeKind.Deleted, CodeOp.Stage, "git add -A -- a"),
+            (base, "echo 2 >> a; git add a; echo 3 >> a", ".", "a", CodeKind.Modified, CodeOp.Stage, "git add -A -- a"),
+            (base, "echo 2 >> a; git add a; echo 3 >> a", ".", "a", CodeKind.Modified, CodeOp.Unstage, "git restore --staged -- a"),
+            (base, "chmod +x a", ".", "a", CodeKind.Modified, CodeOp.Stage, "git add -A -- a"),
+            (base, "chmod +x a; git add a", ".", "a", CodeKind.Modified, CodeOp.Unstage, "git restore --staged -- a"),
+            (base, "ln -s a link", ".", "link", CodeKind.Untracked, CodeOp.Stage, "git add -A -- link"),
+            (base, "ln -s a l; git add l; git commit -qm l; ln -sfn x l", ".", "l", CodeKind.Modified, CodeOp.Stage, "git add -A -- l"),
+            (base, "echo n > new; git add new", ".", "new", CodeKind.Added, CodeOp.Unstage, "git restore --staged -- new"),
+            (base, "rm a; git add a", ".", "a", CodeKind.Deleted, CodeOp.Unstage, "git restore --staged -- a"),
+            // Listed twice: deleted in the index, untracked in the folder.
+            (base, "git rm -q --cached a", ".", "a", CodeKind.Deleted, CodeOp.Unstage, "git restore --staged -- a"),
+            (base, "git rm -q --cached a; echo 2 >> a", ".", "a", CodeKind.Untracked, CodeOp.Stage, "git add -A -- a"),
+            (base, "echo 1 > 'a b c'; echo 2 >> a", ".", "a b c", CodeKind.Untracked, CodeOp.Stage, "git add -A -- 'a b c'"),
+            (base, "echo 1 >> x; echo 2 > '*'", ".", "*", CodeKind.Untracked, CodeOp.Stage, "git add -A -- '*'"),
+            (base, "echo 1 >> x; echo 2 > '*'; git add -A", ".", "*", CodeKind.Added, CodeOp.Unstage, "git restore --staged -- '*'"),
+            (base, "echo 1 >> a; echo 2 > ':(top)'", ".", ":(top)", CodeKind.Untracked, CodeOp.Stage, "git add -A -- ':(top)'"),
+            (base, "echo 1 > -n; echo 2 >> a", ".", "-n", CodeKind.Untracked, CodeOp.Stage, "git add -A -- -n"),
+            (base, "echo 1 > \"$$(printf 'two\\nlines')\"; echo 2 >> a", ".", "two\nlines", CodeKind.Untracked, CodeOp.Stage, "git add -A -- \"$$(printf 'two\\nlines')\""),
+            // The name is a directory now: only the file that went is staged.
+            (base, "rm a; mkdir a; echo b > a/b", ".", "a", CodeKind.Deleted, CodeOp.Stage, "git rm -q --cached -- a"),
+            (new, "echo 1 > n; echo 1 > m", ".", "n", CodeKind.Untracked, CodeOp.Stage, "git add -A -- n"),
+            (new, "echo 1 > n; echo 1 > m; git add -A", ".", "n", CodeKind.Added, CodeOp.Unstage, "git rm -q --cached -- n"),
+            (new, "echo 1 > n; git add n; echo 2 >> n", ".", "n", CodeKind.Added, CodeOp.Unstage, "git rm -q --cached -f -- n"),
+            (tree, "echo 2 >> a", "wt", "a", CodeKind.Modified, CodeOp.Stage, "git add -A -- a"),
+            (tree, "echo 2 >> a; git add a", "wt", "a", CodeKind.Modified, CodeOp.Unstage, "git restore --staged -- a"),
+            (module, "echo 2 >> a", "top/sub", "a", CodeKind.Modified, CodeOp.Stage, "git add -A -- a"),
+            (module, "echo 2 >> a; git add a", "top/sub", "a", CodeKind.Modified, CodeOp.Unstage, "git restore --staged -- a"),
+            (linked, "echo 2 >> a", "link", "a", CodeKind.Modified, CodeOp.Stage, "git add -A -- a"),
+        ] {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-act")?
+            let dir: str = tmp.path()
+            defer tmp.close()?
+            assert codet_sh(dir, "for d in a b; do mkdir $$d; (cd $$d; ${firsts[first]}${change}); done")
+            // Another repository named by the client's variables is not the one written to.
+            let env: Vec<(str, str)> = cact_env(dir)
+            env.push(("GIT_DIR", "${dir}/b/.git"))
+            let said: str = cact_act("${dir}/a/${sub}", path, kind, op, env.view_of())
+            if !said.is_empty() { dbg(change.clone()); dbg(said.clone()) }
+            assert said == ""
+            assert codet_sh(dir, "cd b/${sub}; export GIT_LITERAL_PATHSPECS=1; ${same}")
+            let cmd: std.sys.Command = std.sys.command("sh")
+            std.sys.arg(mut cmd, "-ec")
+            std.sys.arg(mut cmd, CACT_SAME)
+            std.sys.arg(mut cmd, sub)
+            cmd.cwd = dir.clone()
+            let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+            if !(out.status is .Code(code) && code == 0u8) { dbg(change.clone()); dbg(out.stderr) }
+            assert out.status is .Code(code) && code == 0u8
+        }
+    }
+}
+
+test "what s and u refuse, and what they say when git fails" {
+    for (op, kind, staged, unstaged, why) in [
+        (CodeOp.Stage, CodeKind.Modified, false, true, ""),
+        (CodeOp.Stage, CodeKind.Modified, true, false, ""),
+        (CodeOp.Stage, CodeKind.Deleted, false, true, ""),
+        (CodeOp.Stage, CodeKind.Deleted, true, false, "Already staged"),
+        (CodeOp.Stage, CodeKind.Conflict, false, true, "Resolve the conflict first: staging would mark it resolved"),
+        (CodeOp.Unstage, CodeKind.Conflict, false, true, "Resolve the conflict first"),
+        (CodeOp.Unstage, CodeKind.Untracked, false, true, "Nothing staged for this file"),
+        (CodeOp.Unstage, CodeKind.Added, true, true, ""),
+    ] {
+        assert (code_refusal(op, kind, staged, unstaged) ?? "") == why
+    }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-act")?
+        let dir: str = tmp.path()
+        defer tmp.close()?
+        assert codet_sh(dir, "git init -q -b main r; cd r; n=\"$$(printf 'n\\377')\"; echo 1 > a; echo 1 > \"$$n\"; git add -A; git commit -qm x; git checkout -qb o; echo 2 > a; git commit -qam o; git checkout -q main; echo 3 > a; git commit -qam m; git merge o >/dev/null || true; echo 2 > \"$$n\"")
+        let root: str = "${dir}/r"
+        let env: Vec<(str, str)> = cact_env(dir)
+        // It became a conflict after the key was pressed.
+        let act: CodeAct = CodeAct { op: .Stage, root: root.clone(), path: "a", kind: .Modified }
+        assert code_run_act(act, env.view_of()) == "Could not stage: it has a conflict to resolve first"
+        assert cact_act(root, "n\u{fffd}", .Modified, .Stage, env.view_of()) == "Could not stage: its name is not valid UTF-8"
+        assert codet_sh(root, "test \"$$(git ls-files -u | wc -l)\" = 3; : > new; : > .git/index.lock")
+        let said: str = cact_act(root, "new", .Untracked, .Stage, env.view_of())
+        assert said.starts_with("Could not stage: Unable to create '.git/index.lock': File exists")
+        assert std.sys.Fs.exists("${root}/.git/index.lock")?
+        assert cact_act(root, "new", .Untracked, .Stage, [("PATH", "${dir}:.")]) == "Could not stage: git was not found in PATH"
+        // A merge that changes nothing is still committed.
+        assert codet_sh(dir, "git init -q -b main m; cd m; git commit -q --allow-empty -m x; git checkout -qb p; git commit -q --allow-empty -m p; git checkout -q main")
+        assert code_commit_start("${dir}/m", env.view_of()) is .Err(why) && why == "Nothing staged to commit"
+        assert codet_sh(dir, "git -C m merge -q --no-ff --no-commit p")
+        assert code_commit_start("${dir}/m", env.view_of()) is .Ok(_)
+    }
+}
+
+/// Runs the commit pane's command without a terminal, the editor writing the message.
+priv fn cact_commit(start: CodeEditStart, dir: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("sh")
+    for arg in start.argv {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.cwd = start.root.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=${dir}", "GIT_CONFIG_NOSYSTEM=1", "GIT_EDITOR=echo m >", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t"])
+    let ran: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match move ran {
+        .Some(out) => out.status is .Code(code) && code == 0u8,
+        .None => false,
+    }
+}
+
+test "c commits in a linked worktree, a submodule and through a symlink" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-act")?
+        let dir: str = tmp.path()
+        defer tmp.close()?
+        assert codet_sh(dir, "git init -q -b main lib; cd lib; echo 1 > a; git add a; git commit -qm x; git worktree add -q ../wt; cd ..; git init -q -b main top; cd top; git -c protocol.file.allow=always submodule add -q ../lib sub; git commit -qm s; cd ..; ln -s lib link")
+        for at in ["wt", "top/sub", "link"] {
+            assert codet_sh(dir, "cd ${at}; echo ${at} >> a; git add a")
+            let root: str = codet_scan("${dir}/${at}").root
+            let .Ok(start) = code_commit_start(root, cact_env(dir).view_of()) else { assert false; return }
+            assert cact_commit(start, dir)
+            assert codet_sh(dir, "cd ${at}; test \"$$(git log -1 --format=%s)\" = m; test -z \"$$(git status --porcelain)\"")
+        }
+    }
+}
+
+test "s, u and c never write to the repository around the one shown" {
+    provide { std.sys.Host, std.os.Libc } {
+        // The folder around the nested repository, and how that one stops being one after the key.
+        for (folder, spoil) in [
+            ("p", "mv .git ../../aside"),
+            // Still a `.git` directory, but one Git passes over while the index reads as before.
+            ("p", "mv .git/objects ../../aside"),
+            ("p", "mv .git/HEAD ../../aside"),
+            ("p", "mv .git ../../aside; echo 'gitdir: nowhere' > .git"),
+            ("a:b", "mv .git/objects ../../aside"),
+        ] {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-act")?
+            let dir: str = tmp.path()
+            defer tmp.close()?
+            assert codet_sh(dir, "git init -q -b main '${folder}'; cd '${folder}'; mkdir in; echo 1 > in/f; git add -A; git commit -qm x; echo 2 >> in/f; git add -A; echo 2 >> in/f; git init -q -b main in; cd in; git add f; git commit -qm y; echo 3 >> f; git add f; echo 4 >> f")
+            let env: Vec<(str, str)> = cact_env(dir)
+            env.push(("GIT_EDITOR", "echo m >"))
+            let root: str = codet_scan("${dir}/${folder}/in").root
+            let state: str = "git -C '${dir}/${folder}' ls-files -s; git -C '${dir}/${folder}' rev-parse HEAD; cksum < '${dir}/${folder}/.git/index'"
+            // Read while the nested repository is still whole, to start its commit after it is not.
+            let start: Result<CodeEditStart, str> = code_commit_start(root, env.view_of())
+            assert (start is .Err(_)) == (folder == "a:b")
+            assert codet_sh(dir, "(${state}) > before; cd '${folder}/in'; ${spoil}")
+            for (op, verb) in [(CodeOp.Stage, "stage"), (CodeOp.Unstage, "unstage")] {
+                let said: str = code_run_act(CodeAct { op, root: root.clone(), path: "f", kind: .Modified }, env.view_of())
+                if !said.starts_with("Could not ${verb}: ") { dbg(spoil.clone()); dbg(said.clone()) }
+                assert said.starts_with("Could not ${verb}: ")
+            }
+            assert code_commit_start(root, env.view_of()) is .Err(why) && why.starts_with("Could not commit: ")
+            // The pane of a commit asked for before: its git finds no repository.
+            if start is .Ok(run) {
+                assert !cact_commit(run, dir)
+            }
+            assert codet_sh(dir, "test \"$$(${state})\" = \"$$(cat before)\"")
+        }
+    }
+}
+
+test "a key acts on the file selected when it was pressed, and nothing is asked during a commit" {
+    let c: CodeView = CodeView {}
+    let _ = code_next_job(mut c, 1u64, "/r", true, 0u64)
+    let _ = code_apply(mut c, cvt_scan(c.seq, ["a", "b"], "a"), 10u64, 1u64)
+    assert code_select(mut c, 1u64, 10u64)
+    assert code_ask_act(mut c, .Stage) is .None
+    // The list changes before the reading task takes the key.
+    let _ = code_apply(mut c, cvt_scan(c.seq, ["0", "a", "c"], "c"), 10u64, 2u64)
+    let .Some(job) = code_next_job(mut c, 1u64, "/r", true, 3u64) else { assert false; return }
+    assert job.scan && !job.edit && job.act is .Some(act) && act.path == "b" && act.root == "/r" && act.op is .Stage
+    c.busy = false
+    assert code_ask_act(mut c, .Commit) is .None
+    for op in [CodeOp.Stage, CodeOp.Unstage, CodeOp.Commit] {
+        assert code_ask_act(mut c, op) == .Some("Finish the commit first")
+    }
+    let .Some(commit) = code_next_job(mut c, 1u64, "/r", true, 4u64) else { assert false; return }
+    assert !commit.scan && commit.act is .Some(act) && act.op is .Commit
+    // A lost task does not leave the view waiting for a pane that will not come.
+    code_lost(mut c, 5u64)
+    assert !c.committing && code_ask_act(mut c, .Commit) is .None
+}
+
+test "the staged mark and count tell all, part and none apart" {
+    assert code_staged_mark(true, false) == "●" && code_staged_mark(true, true) == "◐" && code_staged_mark(false, true) == " "
+    let files: Vec<CodeFile> = [cvt_file("a", .Modified), cvt_file("b", .Modified)]
+    assert code_staged_count(files.view_of(), 0u64) == ""
+    files[0u64].staged = true
+    assert code_staged_count(files.view_of(), 0u64) == "1 staged" && code_staged_count(files.view_of(), 3u64) == "1+ staged"
+}
+
+/// A window on `dir/r` showing Code, its client's variables those of the test and `editor`.
+priv fn cact_open(mut app: BtApp, dir: str, editor: str) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.Log, std.sys.Clock, std.sys.Poll, std.sys.Process }
+{
+    let env: Vec<(str, str)> = cact_env(dir)
+    env.push(("EDITOR", editor.clone()))
+    app.groups.push(BtGroup { id: 7u64, conn: 0u64, env: move env, theme_override: .None, cwd: "" })
+    app.wins[0u64].group = 7u64
+    app.wins[0u64].model.panes[0u64].cwd = "${dir}/r"
+    code_toggle(mut app.wins[0u64])
+    cedt_read(mut app)
+}
+
+priv fn cact_type(mut app: BtApp, ch: i32)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let mux: BtMux = BtMux.None
+    defer bt_mux_release(move mux)
+    let _ = bt_handle_host_event(mut app, app.wins[0u64].model.win_id, dmtm_host_event(ui.engine.EV_TEXT, 0u32, ch, ch), "", mux, std.sys.Clock.now())
+}
+
+/// What the commit pane shows, once it holds `want`.
+priv fn cact_wait_text(mut app: BtApp, want: str) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.Log, std.sys.Clock, std.sys.Poll }
+{
+    let mux: BtMux = BtMux.None
+    defer bt_mux_release(move mux)
+    let until: u64 = cedt_deadline()
+    while std.sys.Clock.now() < until {
+        let events: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+        bt_poll_inline_locals(mut app, std.sys.Clock.now(), mut events)
+        bt_apply_mux_events(mut app, move events, mux, std.sys.Clock.now())
+        let .Some(pane) = code_editor_pane(app.wins[0u64].model) else { return false }
+        let .Some(at) = bt_find_pane_idx(app.wins[0u64].model.panes.view_of(), pane) else { return false }
+        let text: str = ""
+        for r in 0u64..app.wins[0u64].model.panes[at].state.term.size().rows {
+            text.push(app.wins[0u64].model.panes[at].state.term.row_text(r))
+            text.push("\n")
+        }
+        if text.contains(want) { return true }
+        ui.WindowHost.wait(5u64)
+    }
+    false
+}
+
+test "c runs git commit in the diff's place; only a failed one waits for a key" {
+    provide {
+        ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Host,
+        ui.desktop.Host.Memory, std.Log.Null, http.LiteralLookup,
+    } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-act")?
+        let dir: str = tmp.path()
+        defer tmp.close()?
+        assert codet_sh(dir, "git init -q -b main r; cd r; echo 1 > a; git add a; git commit -qm x; echo 2 >> a")
+        // It writes what `msg` holds; with none it leaves git's template, which is an empty message.
+        assert codet_sh(dir, "printf '#!/bin/sh\\nif [ -f ${dir}/msg ]; then cat ${dir}/msg > \"$$1\"; fi\\n' > edit; chmod +x edit")
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        assert cact_open(mut app, dir, "${dir}/edit")
+        let commits: str = "test \"$$(git -C r rev-list --count HEAD)\" = "
+
+        // Nothing staged: said, and no pane.
+        cact_type(mut app, 99i32)
+        assert cedt_read(mut app)
+        assert app.wins[0u64].model.toast == "Nothing staged to commit" && code_editor_pane(app.wins[0u64].model) is .None
+        app.wins[0u64].model.toast = ""
+
+        // `s`, then an empty message: back at once, nothing committed, still staged.
+        cact_type(mut app, 115i32)
+        assert cedt_read(mut app)
+        assert app.wins[0u64].model.code[0u64].files[0u64].staged && app.wins[0u64].model.toast == ""
+        cact_type(mut app, 99i32)
+        assert cedt_read(mut app)
+        assert app.wins[0u64].model.code[0u64].editor is .Some(run) && run.commit
+        assert cedt_pump(mut app)
+        assert app.wins[0u64].model.toast == "" && app.wins[0u64].model.panes.len() == 2u64
+        assert codet_sh(dir, "${commits}1; test -n \"$$(git -C r diff --cached)\"")
+
+        // A hook that refuses: its output stays until a key; what was typed while it ran is not one.
+        assert codet_sh(dir, "echo 'a message' > msg; printf '#!/bin/sh\\necho hook says no\\nsleep 1\\nexit 1\\n' > r/.git/hooks/pre-commit; chmod +x r/.git/hooks/pre-commit")
+        cact_type(mut app, 99i32)
+        assert cedt_read(mut app)
+        assert cact_wait_text(mut app, "hook says no")
+        cact_type(mut app, 120i32)
+        assert cact_wait_text(mut app, "Press any key")
+        ui.WindowHost.wait(100u64)
+        assert cact_wait_text(mut app, "hook says no")
+        cact_type(mut app, 113i32)
+        assert cedt_pump(mut app)
+        assert app.wins[0u64].model.toast == ""
+        assert codet_sh(dir, "${commits}1; rm r/.git/hooks/pre-commit")
+
+        // One that refuses the message, after the editor.
+        assert codet_sh(dir, "printf '#!/bin/sh\\necho bad message\\nexit 1\\n' > r/.git/hooks/commit-msg; chmod +x r/.git/hooks/commit-msg")
+        cact_type(mut app, 99i32)
+        assert cedt_read(mut app)
+        assert cact_wait_text(mut app, "Press any key") && cact_wait_text(mut app, "bad message")
+        cact_type(mut app, 113i32)
+        assert cedt_pump(mut app)
+        assert codet_sh(dir, "${commits}1; rm r/.git/hooks/commit-msg")
+
+        // A normal one: back at once, and the list is read again.
+        cact_type(mut app, 99i32)
+        assert cedt_read(mut app)
+        assert cedt_pump(mut app)
+        assert cedt_read(mut app)
+        assert app.wins[0u64].model.toast == "" && app.wins[0u64].model.code[0u64].files.len() == 0u64
+        assert codet_sh(dir, "${commits}2; test \"$$(git -C r log -1 --format=%s)\" = 'a message'")
+
+        // Closing the window ends the commit and its hook, and leaves no lock.
+        assert codet_sh(dir, "echo 3 >> r/a; git -C r add a; printf '#!/bin/sh\\necho $$$$ > ${dir}/pid\\nexec sleep 30\\n' > r/.git/hooks/pre-commit; chmod +x r/.git/hooks/pre-commit")
+        cact_type(mut app, 99i32)
+        assert cedt_read(mut app)
+        let pid: str = ""
+        let until: u64 = cedt_deadline()
+        while std.sys.Clock.now() < until {
+            pid = std.sys.Fs.read_text("${dir}/pid") ?? ""
+            if pid.ends_with("\n") { break }
+            ui.WindowHost.wait(5u64)
+        }
+        assert pid.ends_with("\n")
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        bt_close_window_force(mut app, app.wins[0u64].model.win_id, mux)
+        let gone: bool = false
+        let last: u64 = cedt_deadline()
+        while std.sys.Clock.now() < last {
+            if !std.sys.Fs.exists("/proc/${pid.trim()}/stat")? && !std.sys.Fs.exists("${dir}/r/.git/index.lock")? {
+                gone = true
+                break
+            }
+            ui.WindowHost.wait(5u64)
+        }
+        assert gone
+    }
+}
+
+test "copying from the diff gives the file's text, without numbers and signs" {
+    provide {
+        ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Host,
+        ui.desktop.Host.Memory, std.Log.Null, http.LiteralLookup,
+    } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-act")?
+        let dir: str = tmp.path()
+        defer tmp.close()?
+        let long: str = "${std.text.repeat("word ", 60u64)}漢字 end"
+        // Forty tabs in a row cross every wrap; `printf` reads them from their escapes.
+        let tabs: str = std.text.repeat("\t", 40u64)
+        let escapes: str = std.text.repeat("\\t", 40u64)
+        assert codet_sh(dir, "git init -q -b main r; cd r; printf 'first\\nsecond\\n' > a; git add a; git commit -qm x; printf 'first\\n${long}\\n\\n  - 12 + x\\n\\tif x\\nkey\\tvalue\\nz${escapes}end\\n' > a")
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        // A few cells narrower, so a wrap falls inside a tab.
+        app.wins[0u64].model.win_w -= 32.0
+        assert cact_open(mut app, dir, "true")
+        code_sync(mut app.wins[0u64], 1u64)
+        let cols: u64 = app.wins[0u64].model.code[0u64].pane[0u64].term.size().cols
+        let at: u64 = 0u64
+        for i in 0u64..app.wins[0u64].model.code[0u64].diff[0u64].rows.len() {
+            if app.wins[0u64].model.code[0u64].diff[0u64].rows[i].text == long { at = i }
+        }
+        let first: u64 = app.wins[0u64].model.code[0u64].row_line[at].to_u64()
+        let after: u64 = app.wins[0u64].model.code[0u64].row_line[at + 1u64].to_u64()
+        let gutter: u64 = app.wins[0u64].model.code[0u64].gutter
+        let lines: u64 = app.wins[0u64].model.code[0u64].line_from.len()
+        assert after > first + 1u64
+        let lead: u64 = app.wins[0u64].model.code[0u64].row_line[at + 3u64].to_u64()
+        let mid: u64 = app.wins[0u64].model.code[0u64].row_line[at + 4u64].to_u64()
+        let many: u64 = app.wins[0u64].model.code[0u64].row_line[at + 5u64].to_u64()
+        // The second line of the tabs starts inside one of them: its cells after the `z`'s tab come
+        // in eights, and the room left of the gutter is not a multiple of eight.
+        let room: u64 = cols - gutter
+        assert room % 8u64 != 0u64 && app.wins[0u64].model.code[0u64].row_line.len() == at + 6u64
+        let rest: str = tabs[room / 8u64 + 1u64..40u64].clone()
+        // the first and last cell, inclusive; the shape; what is copied.
+        for (top, left, bottom, right, kind, want) in [
+            (first, gutter, after - 1u64, cols - 1u64, vt.SelectionKind.Char, long.clone()),
+            // From the gutter, as a drag over the numbers does.
+            (first, 0u64, after - 1u64, cols - 1u64, vt.SelectionKind.Char, long.clone()),
+            (first, gutter + 5u64, first, gutter + 8u64, vt.SelectionKind.Char, "word"),
+            (first, gutter + 11u64, first, gutter + 11u64, vt.SelectionKind.Word, "word"),
+            // Everything: no hunk header, no note, the empty line kept.
+            (0u64, 0u64, lines - 1u64, cols - 1u64, vt.SelectionKind.Char, "first\nsecond\n${long}\n\n  - 12 + x\n\tif x\nkey\tvalue\nz${tabs}end"),
+            // A tab at the start of a line: whole, from its first cell only, and without it.
+            (lead, gutter, lead, gutter + 11u64, vt.SelectionKind.Char, "\tif x"),
+            (lead, gutter, lead, gutter + 8u64, vt.SelectionKind.Char, "\ti"),
+            (lead, gutter + 3u64, lead, gutter + 11u64, vt.SelectionKind.Char, "if x"),
+            // A tab in the middle, and a selection that ends or starts inside it.
+            (mid, gutter, mid, cols - 1u64, vt.SelectionKind.Char, "key\tvalue"),
+            (mid, gutter, mid, gutter + 3u64, vt.SelectionKind.Char, "key\t"),
+            (mid, gutter + 4u64, mid, gutter + 9u64, vt.SelectionKind.Char, "va"),
+            // Across a wrap: the tab is given once, on the line that has its first cell.
+            (many, gutter, lines - 1u64, cols - 1u64, vt.SelectionKind.Char, "z${tabs}end"),
+            (many + 1u64, gutter, lines - 1u64, cols - 1u64, vt.SelectionKind.Char, "${rest}end"),
+            // A hunk header holds no file text.
+            (0u64, 0u64, 0u64, cols - 1u64, vt.SelectionKind.Line, ""),
+        ] {
+            app.wins[0u64].model.code[0u64].pane[0u64].term.set_selection(vt.Selection {
+                anchor: vt.AbsPoint.new(top, left), focus: vt.AbsPoint.new(bottom, right), kind,
+            })
+            let got: str = code_pane_take(mut app.wins[0u64], ui.terminal.PaneInput.Copy, 2u64) ?? ""
+            if got != want { dbg(got.clone()) }
+            assert got == want
+        }
+
+        // `copy_on_select`: a drag with the pointer takes the same way, on letting go.
+        app.wins[0u64].model.cfg.copy_on_select = true
+        let l: CodeLayout = code_layout_of(app.wins[0u64].model)
+        let copied: str = ""
+        for (kind, x, y) in [
+            (ui.engine.EV_DOWN, 2.0f32, 2.0f32),
+            (ui.engine.EV_MOVE, l.pane.w - 20.0, 150.0f32),
+            (ui.engine.EV_UP, l.pane.w - 20.0, 150.0f32),
+        ] {
+            let ev = dmtm_host_event(kind, 0u32, (x * 16.0).to_i32(), (y * 16.0).to_i32())
+            let .Some(inp) = code_translate(mut app.wins[0u64], ev, x, y, "") else { continue }
+            if code_pane_take(mut app.wins[0u64], inp, 3u64) is .Some(text) { copied = move text }
+        }
+        assert copied.starts_with("first\nsecond\n") && copied == code_selected_source(app.wins[0u64].model.code[0u64])
+
+        // Not from a pane that still shows an older diff, and a redraw drops the selection.
+        app.wins[0u64].model.code[0u64].version += 1u64
+        assert code_selected_source(app.wins[0u64].model.code[0u64]) == ""
+        code_sync(mut app.wins[0u64], 4u64)
+        assert app.wins[0u64].model.code[0u64].pane[0u64].term.selection() is .None
+    }
+}

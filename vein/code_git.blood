@@ -22,12 +22,23 @@ priv fn code_scan(cwd: str) -> Result<CodeSnapshot, CodeError>
         .Ok(code_scan_repo(cwd)?)
     } catch {
         git.Error.NotARepo => .Err(.NoRepository),
-        git.Error.BadGitFile => .Err(code_failed("a .git file or config is malformed")),
-        git.Error.ObjectTooLarge { size } => .Err(code_failed("a changed file is over ${size} bytes")),
-        git.Error.UnsupportedFormat => .Err(code_failed("unsupported repository format")),
-        git.Error.Index { error } => .Err(code_failed("unreadable index: ${error}")),
         std.sys.IoError { path, .. } => .Err(code_failed("could not read ${path}")),
-        other => .Err(code_failed("${other}")),
+        other => .Err(code_failed(code_git_words(other))),
+    }
+}
+
+/// What went wrong with a repository, for a line of the view.
+priv fn code_git_words(e: git.Error) -> str {
+    match e {
+        .NotARepo => "not a Git repository",
+        .BadGitFile => "a .git file or config is malformed",
+        .RefNotFound | .BadRef | .RefLoop | .InvalidOid => "a branch or HEAD points nowhere or is damaged",
+        .ObjectNotFound => "an object is missing from the repository",
+        .ObjectTooLarge { size } => "a changed file is over ${size} bytes",
+        .UnsupportedFormat => "unsupported repository format",
+        .Index { error: .UnsupportedExtension { .. } } => "split and sparse indexes are not supported",
+        .Index { .. } => "the index cannot be read",
+        _ => "the repository's data is damaged",
     }
 }
 
@@ -37,14 +48,32 @@ priv fn code_scan_repo(cwd: str) -> CodeSnapshot
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { git.Error, std.sys.IoError }
 {
     let began: u64 = std.sys.Clock.now()
-    let repo: git.Repo = git.discover(cwd)?
+    let repo: git.Repo = code_discover(cwd)?
     if repo.bare { fail git.Error.NotARepo }
     let excludes: walk.Ignore = code_global_excludes()
-    let entries: Vec<git.status.Entry> = code_mend(repo, move code_status(repo)?, excludes)?
+    let (status, seen) = code_status(repo)?
+    let entries: Vec<git.status.Entry> = code_mend(repo, move status, excludes)?
+    // A folder with a `.git` that is not one: its files, which Git lists, not the folder.
+    let plain: Vec<str> = []
     let files: Vec<CodeFile> = []
     for e in entries {
         if e.worktree is .Untracked && code_excluded(excludes, e.path) { continue }
+        if e.worktree is .Untracked && e.path.ends_with("/") {
+            let rel: str = e.path[0u64..e.path.len() - 1u64].clone()
+            if !git_marks(std.path.join(repo.root, rel)) {
+                plain.push(move rel)
+                continue
+            }
+        }
         files.push(code_file(e))
+    }
+    let unread: u64 = seen.unread
+    if !seen.odd.is_empty() || !plain.is_empty() {
+        let odd: CodeOdd = code_odd_files(repo, code_index(repo)?, seen.odd.view_of(), plain.view_of())
+        unread += odd.unread
+        for i in 0u64..odd.files.len() {
+            if !code_excluded(excludes, odd.files[i].path) { files.push(code_copy_file(odd.files[i])) }
+        }
     }
     files.sort_by(|a: CodeFile, b: CodeFile| -> std.Ordering {
         let ga: u8 = code_group(a.kind)
@@ -64,6 +93,7 @@ priv fn code_scan_repo(cwd: str) -> CodeSnapshot
         files: files,
         more: more,
         took_ns: std.sys.Clock.now() - began,
+        note: code_scan_note(unread),
     }
 }
 
@@ -82,7 +112,27 @@ priv layer CodeBigFiles(root: str, git_dir: str, common_dir: str): std.sys.Fs ne
     ..
 }
 
-priv fn code_status(repo: git.Repo) -> Vec<git.status.Entry>
+/// The status, and what its walk of the worktree could not list.
+priv fn code_status(repo: git.Repo) -> (Vec<git.status.Entry>, CodeSeen)
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError }
+{
+    let seen = std.sync.Shared.new_mutex(CodeSeenDirs { odd: std.Map.new(), unread: std.Map.new() })
+    defer std.sync.Shared.release_mutex(move seen)
+    let entries: Vec<git.status.Entry> = provide { CodeListing(seen, repo.root.clone()) } {
+        code_status_of(repo)?
+    }
+    let met: CodeSeen = seen.with_mutex { s =>
+        let odd: Vec<CodeOddNames> = []
+        for dir in s.odd.keys() {
+            if s.odd.get_cloned(dir) is .Some(names) { odd.push(CodeOddNames { dir: dir.clone(), names: move names }) }
+        }
+        CodeSeen { odd: move odd, unread: s.unread.len() }
+    }
+    met.odd.sort_by(|a: CodeOddNames, b: CodeOddNames| -> std.Ordering { a.dir.cmp(b.dir) })
+    (entries, met)
+}
+
+priv fn code_status_of(repo: git.Repo) -> Vec<git.status.Entry>
     needs { std.sys.Fs } fails { git.Error, std.sys.IoError }
 {
     try {
@@ -229,11 +279,13 @@ priv fn code_sub_changed(root: str, rel: str, oid: git.Oid, excludes: walk.Ignor
 
 /// Whether the repository at `path` has changes to tracked files, and untracked ones.
 /// `.None` when its status cannot be read.
-priv fn code_sub_dirty(path: str, excludes: walk.Ignore) -> Option<(bool, bool)> needs { std.sys.Fs } {
-    let found: Option<Vec<git.status.Entry>> = try code_sub_status(path)
-    let .Some(entries) = move found else { return .None }
+priv fn code_sub_dirty(path: str, excludes: walk.Ignore) -> Option<(bool, bool)>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let found: Option<(Vec<git.status.Entry>, Vec<CodeFile>)> = try code_sub_status(path)
+    let .Some((entries, odd)) = move found else { return .None }
     let tracked: bool = false
-    let untracked: bool = false
+    let untracked: bool = odd.any(|f: CodeFile| -> bool { !code_excluded(excludes, f.path) })
     for e in entries {
         if !(e.worktree is .Untracked) {
             tracked = true
@@ -244,10 +296,20 @@ priv fn code_sub_dirty(path: str, excludes: walk.Ignore) -> Option<(bool, bool)>
     .Some((tracked, untracked))
 }
 
-priv fn code_sub_status(path: str) -> Vec<git.status.Entry>
-    needs { std.sys.Fs } fails { git.Error, std.sys.IoError }
+/// The status of a submodule, and the untracked files that status cannot name.
+priv fn code_sub_status(path: str) -> (Vec<git.status.Entry>, Vec<CodeFile>)
+    needs { std.sys.Fs, std.os.Libc } fails { git.Error, std.sys.IoError }
 {
-    code_status(git.discover(path)?)?
+    // Not the repository around it.
+    if !git_marks(path) { fail git.Error.NotARepo }
+    let repo: git.Repo = code_discover(path)?
+    let (entries, seen) = code_status(repo)?
+    let odd: Vec<CodeFile> = []
+    if !seen.odd.is_empty() {
+        let CodeOdd { files, .. } = code_odd_files(repo, code_index(repo)?, seen.odd.view_of(), [])
+        odd = move files
+    }
+    (entries, odd)
 }
 
 priv fn code_big_untouched(repo: git.Repo, ix: git.index.Index, path: str) -> bool
@@ -369,7 +431,7 @@ priv fn code_count(repo: git.Repo, mut files: Vec<CodeFile>)
     for i in 0u64..files.len() {
         if spent >= CODE_COUNT_BYTES || i >= CODE_COUNT_FILES { return }
         // A nested repository is listed as `dir/`: there is nothing to count.
-        if files[i].path.ends_with("/") { continue }
+        if files[i].path.ends_with("/") || files[i].odd { continue }
         if ix is .Some(index) && code_odd_name(index, files[i].path) { continue }
         let (old, new) = code_sides(repo.root, mut store, tree, files[i], CODE_COLOUR_MAX)
         spent += old.data.len() + new.data.len()

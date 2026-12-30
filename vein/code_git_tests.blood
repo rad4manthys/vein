@@ -375,6 +375,53 @@ test "a name that is not UTF-8 is not taken for deleted" {
     }
 }
 
+// Names that are not UTF-8, each a case of its own: at the top, ignored, in a folder, a folder of
+// that name holding only new files, one holding a tracked file too, a link, a pipe, in a submodule.
+priv const CODET_HIDDEN: str = r#"
+git init -q -b main lib && (cd lib && echo a > f && git add f && git commit -qm 1)
+git init -q -b main repo && cd repo
+n="$(printf 'bad\377')"
+printf '*.ign\n' > .gitignore; mkdir sub "kept$n"; echo k > "kept$n/tracked"; echo s > sub/s
+git -c protocol.file.allow=always submodule add -q ../lib mod
+git add -A; git commit -qm base
+echo x > "$n.txt"; echo x > "$n.ign"; echo x > "sub/$n"; mkdir -p "new$n/deeper"; echo x > "new$n/deeper/f"
+echo x > "new$n/g.ign"; echo x > "kept$n/added"; ln -s f "link$n"; mkfifo "pipe$n"; echo x > "mod/$n"
+"#
+
+test "a file whose name cannot be spelt is listed, and a folder that cannot be read is told" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-code")?
+        assert codet_sh(tmp.path(), CODET_HIDDEN)
+        let repo: str = std.path.join(tmp.path(), "repo")
+        let snap: CodeSnapshot = codet_scan(repo)
+        let listed: str = std.text.join(snap.files.map(|f: CodeFile| -> str { "${if f.odd { "!" } else { "" }}${f.path}" }), " ")
+        let want: str = "mod !bad\u{fffd}.txt !keptbad\u{fffd}/added !linkbad\u{fffd} !newbad\u{fffd}/deeper/f !sub/bad\u{fffd}"
+        if listed != want { dbg(listed.clone()) }
+        assert listed == want && snap.note == ""
+        // As many as Git shows.
+        assert codet_sh(repo, "test $$(git status --porcelain -uall | wc -l) = 6")
+        assert codet_rows(codet_diff(snap, "bad\u{fffd}.txt")) == "Note 0 0 ${CODE_ODD_NOTE}\n"
+
+        // Neither a key nor the editor takes the spelling for a file.
+        let c: CodeView = CodeView {}
+        let _ = code_follow(mut c, .None, repo, [], 20u64)
+        let _ = code_apply(mut c, CodeReply {
+            seq: c.seq, win_id: 1u64, scan: .Some(.Ok(codet_scan(repo))), path: "", kind: CodeKind.Modified,
+            diff: .None, took_ns: 1u64, dir: repo.clone(), id: .None,
+        }, 20u64, 1u64)
+        c.selected = 1u64
+        assert code_ask_act(mut c, .Stage) == .Some("Could not stage: its name is not valid UTF-8")
+        assert c.acts.is_empty()
+        assert code_edit_start(snap.root, snap.files[1u64], "", "true", "/usr/bin", 0u32) is .Err(_)
+
+        assert codet_sh(repo, "chmod 000 sub")
+        let shut: CodeSnapshot = codet_scan(repo)
+        assert codet_sh(repo, "chmod 755 sub")
+        assert shut.note == "1 folder could not be read"
+        tmp.close()?
+    }
+}
+
 priv const CODET_SUBS: str = r#"
 git init -q -b main lib && (cd lib && echo a > f && git add f && git commit -qm 1)
 git init -q -b main repo && cd repo

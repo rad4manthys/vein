@@ -3,23 +3,32 @@
 namespace vein
 
 priv const CODE_ROW_H_PT: f32 = 24.0
+/// Space above each repository's heading but the first, which has it below.
+priv const CODE_HEAD_GAP_PT: f32 = 6.0
 priv const CODE_HEADER_H_PT: f32 = 36.0
 priv const CODE_LIST_PAD_PT: f32 = 6.0
 /// Below this window width the list is hidden and the header says which file is shown.
 priv const CODE_NARROW_PT: f32 = 480.0
 priv const CODE_SCAN_MIN_NS: u64 = 1_000_000_000u64
 priv const CODE_SCAN_MAX_NS: u64 = 10_000_000_000u64
+/// Doubling reaches any ceiling used here within this many quiet scans.
+priv const CODE_QUIET_MAX: u64 = 12u64
 priv const CODE_DOUBLE_CLICK_NS: u64 = 400_000_000u64
 /// Lines kept above a change that `n` and `p` jump to.
 priv const CODE_CHANGE_LEAD: u64 = 2u64
 
 priv enum CodePhase { Reading, Ready, NoRepository, Failed(str) }
 
-/// One line of the list: a group header, the "and N more" line, or a file.
+/// One line of the list: a heading of a repository, why one could not be read, another title or
+/// the "and N more" line, or a file.
 priv struct CodeItem {
     title: str,
     file: u64,
     is_file: bool,
+    /// The repository a heading or error line is of.
+    repo: u64 = 0u64,
+    head: bool = false,
+    bad: bool = false,
 }
 
 /// What the pane was last drawn from; any difference draws it again.
@@ -50,16 +59,16 @@ priv struct CodePace {
 }
 
 /// When to scan again: fifty times the cost of the last one, at least one second, doubled for each
-/// quiet scan. The ceiling is a thousand times the cost, between one and ten seconds: a cheap
-/// repository stays quick to show a change, and idle scanning stays within 0.1% of a core.
-/// 0: there is nothing to wait for.
-priv fn code_next_scan_ns(p: CodePace) -> u64 {
+/// quiet scan. The ceiling is `per` times the cost, between one second and `max_ns`: a cheap
+/// repository stays quick to show a change, and idle scanning of one stays within 0.1% of a core
+/// while a scan costs at most 10 ms. 0: there is nothing to wait for.
+priv fn code_next_scan_ns(p: CodePace, per: u64 = 1000u64, max_ns: u64 = CODE_SCAN_MAX_NS) -> u64 {
     if p.at_ns == 0u64 {
         return 0u64
     }
-    let ceiling: u64 = std.num.min(std.num.max(p.took_ns.saturating_mul(1000u64), CODE_SCAN_MIN_NS), CODE_SCAN_MAX_NS)
+    let ceiling: u64 = std.num.min(std.num.max(p.took_ns.saturating_mul(per), CODE_SCAN_MIN_NS), max_ns)
     let wait: u64 = std.num.min(std.num.max(p.took_ns.saturating_mul(50u64), CODE_SCAN_MIN_NS), ceiling)
-    for _ in 0u64..std.num.min(p.quiet, 4u64) {
+    for _ in 0u64..std.num.min(p.quiet, CODE_QUIET_MAX) {
         wait = std.num.min(wait * 2u64, ceiling)
     }
     p.at_ns.saturating_add(wait)
@@ -68,29 +77,43 @@ priv fn code_next_scan_ns(p: CodePace) -> u64 {
 /// Something happened that may have changed the files: back to the short wait.
 priv fn code_stir(mut c: CodeView) {
     c.stirred = true
-    c.pace.quiet = 0u64
+    if code_watched(c) is .Some(r) {
+        c.repos[r].pace.quiet = 0u64
+    }
 }
 
 /// A read that never came back: free the view, and try again after the short wait.
 priv fn code_lost(mut c: CodeView, now_ns: u64) {
-    if c.busy {
-        c.busy = false
-        c.pace = CodePace { at_ns: now_ns, took_ns: 0u64, quiet: 0u64 }
+    if !c.busy { return }
+    c.busy = false
+    c.committing = false
+    if c.searching {
+        c.searching = false
+        c.searched = true
+    } else if code_repo_index(c.repos.view_of(), c.flight) is .Some(r) {
+        c.repos[r].pace = CodePace { at_ns: now_ns, took_ns: 0u64, quiet: 0u64 }
     }
 }
 
 /// The Code view of one window, made when it is first opened.
 priv struct CodeView {
+    /// The directory and the pane the list was made for.
     cwd: str = "",
-    /// Bumped when the directory changes; replies for an older one are dropped.
+    of: Option<PaneId> = .None,
+    /// Bumped when those change; replies for an older one are dropped.
     seq: u64 = 0u64,
-    phase: CodePhase = CodePhase.Reading,
-    root: str = "",
-    branch: str = "",
+    /// The repositories, in the order they are listed.
+    repos: Vec<CodeRepo> = [],
+    /// Their files as one list, and the repository of each.
     files: Vec<CodeFile> = [],
-    more: u64 = 0u64,
+    owner: Vec<u64> = [],
     items: Vec<CodeItem> = [],
     selected: u64 = 0u64,
+    /// While nothing is selected: the selection as it was, and where its repository is listed.
+    left: Option<CodeAt> = .None,
+    left_at: u64 = 0u64,
+    /// What is read for the selected file's repository.
+    at_dir: str = "",
     list_top: u64 = 0u64,
     /// Zero or one: the diff of the selected file.
     diff: Vec<CodeDiff> = [],
@@ -104,10 +127,16 @@ priv struct CodeView {
     shown: Vec<(u32, u32)> = [],
     changes: Vec<u32> = [],
     change_at: Option<u64> = .None,
+    /// Read the watched repository again.
     want_scan: bool = true,
     want_diff: bool = false,
     busy: bool = false,
-    pace: CodePace = CodePace { at_ns: 0u64, took_ns: 0u64, quiet: 0u64 },
+    /// What the read in flight is of, or that it is the search.
+    flight: str = "",
+    searching: bool = false,
+    searched: bool = false,
+    /// Code was opened again: sort the list again.
+    reopen: bool = false,
     /// Something happened since the last scan was started.
     stirred: bool = false,
     click_file: u64 = 0u64,
@@ -116,6 +145,13 @@ priv struct CodeView {
     /// The line of an edit that was asked for and not yet checked.
     ask: Option<u32> = .None,
     editor: Option<CodeEditorRun> = .None,
+    /// `s`, `u` and `c` waiting for the reading task, oldest first.
+    acts: Vec<CodeAct> = [],
+    /// A commit was asked for and its pane is not open yet.
+    committing: bool = false,
+    /// Where each drawn terminal line starts in its row's text, and the columns left of the text.
+    line_from: Vec<u32> = [],
+    gutter: u64 = 0u64,
 }
 
 // ---- layout ----
@@ -192,9 +228,18 @@ priv fn code_list_top(top: u64, at: u64, rows: u64, total: u64) -> u64 {
 }
 
 priv fn code_reveal(mut c: CodeView, rows: u64) {
+    if c.selected == CODE_NO_FILE {
+        // The list stays where the reader has it.
+        c.list_top = std.num.min(c.list_top, c.items.len().saturating_sub(rows))
+        return
+    }
     for i in 0u64..c.items.len() {
         if c.items[i].is_file && c.items[i].file == c.selected {
-            c.list_top = code_list_top(c.list_top, i, rows, c.items.len())
+            // With the titles directly above it, the heading of its repository among them.
+            let from: u64 = i
+            while from > 0u64 && !c.items[from - 1u64].is_file { from -= 1u64 }
+            let top: u64 = code_list_top(c.list_top, i, rows, c.items.len())
+            c.list_top = if top > from && i - from < rows { from } else { top }
             return
         }
     }
@@ -206,6 +251,10 @@ priv fn code_select(mut c: CodeView, index: u64, rows: u64) -> bool {
         return false
     }
     c.selected = index
+    c.left = .None
+    if code_repo_of(c, index) is .Some(r) {
+        c.at_dir = c.repos[r].dir.clone()
+    }
     c.diff.clear()
     c.version += 1u64
     c.want_diff = true
@@ -237,6 +286,7 @@ priv fn code_find_file(files: [CodeFile], path: str, kind: CodeKind) -> Option<u
 priv struct CodeJob {
     seq: u64,
     win_id: u64,
+    /// The directory whose repository is read or searched below; the reply names it.
     cwd: str,
     /// Scan first, then diff the file at `path` (or the first); otherwise diff `file` under `root`.
     scan: bool,
@@ -251,6 +301,15 @@ priv struct CodeJob {
     visual: str = "",
     editor: str = "",
     search: str = "",
+    /// Run before reading (`s`, `u`) or instead of it (`c`), with the client's variables.
+    act: Option<CodeAct> = .None,
+    env: Vec<(str, str)> = [],
+    /// `cwd` must be the top of the repository found, not somewhere inside it.
+    exact: bool = false,
+    /// Whether a scan is followed by the diff.
+    with_diff: bool = true,
+    /// Instead of reading: look for repositories below `cwd`.
+    below: bool = false,
 }
 
 priv struct CodeReply {
@@ -263,13 +322,21 @@ priv struct CodeReply {
     diff: Option<Result<CodeDiff, CodeError>>,
     /// What the job cost.
     took_ns: u64,
-    /// What an edit job found; nothing else is set then.
+    /// What an edit or commit job found; nothing else is set then.
     edit: Option<Result<CodeEditStart, str>> = .None,
+    commit: bool = false,
+    /// Why `s` or `u` failed; empty when it did not.
+    acted: str = "",
+    /// The job's `cwd`, and which folder the repository found there is.
+    dir: str = "",
+    id: Option<std.sys.FileId> = .None,
+    /// What the search below the folder found.
+    below: Option<Vec<str>> = .None,
 }
 
 /// The task's side of the queue.
 priv fn code_run_queued(queue: std.sync.Channel<CodeJob>) -> Option<CodeReply>
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process }
 {
     match queue.try_recv() {
         .Ok(job) => .Some(code_run_job(move job)),
@@ -279,17 +346,41 @@ priv fn code_run_queued(queue: std.sync.Channel<CodeJob>) -> Option<CodeReply>
 
 /// Runs off the UI thread.
 priv fn code_run_job(move job: CodeJob) -> CodeReply
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process }
 {
-    let CodeJob { seq, win_id, cwd, scan, path, kind, root, file, edit, line, visual, editor, search } = move job
+    let CodeJob {
+        seq, win_id, cwd, scan, path, kind, root, file, edit, line, visual, editor, search, act, env,
+        exact, with_diff, below,
+    } = move job
     let started: u64 = std.sys.Clock.now()
+    if below {
+        let found: Vec<str> = code_search_below(cwd)
+        return CodeReply {
+            seq, win_id, scan: .None, path: "", kind, diff: .None, took_ns: 0u64, dir: move cwd,
+            below: .Some(move found),
+        }
+    }
+    let acted: str = ""
+    if act is .Some(a) {
+        // The pane's own entry: the root around `cwd` may be another one by now.
+        if !exact && !code_is_root(cwd, a.root) { a.gone = true }
+        if a.op is .Commit {
+            let start: Result<CodeEditStart, str> = if a.gone {
+                .Err("Could not commit: ${CODE_GONE}")
+            } else {
+                code_commit_start(a.root, env.view_of())
+            }
+            return CodeReply { seq, win_id, scan: .None, path: "", kind, diff: .None, took_ns: 0u64, edit: .Some(move start), commit: true, dir: move cwd }
+        }
+        acted = code_run_act(a, env.view_of())
+    }
     if edit {
         let start: Option<Result<CodeEditStart, str>> = if file.len() > 0u64 {
             .Some(code_edit_start(root, file[0u64], visual, editor, search, line))
         } else {
             .None
         }
-        return CodeReply { seq, win_id, scan: .None, path: move path, kind, diff: .None, took_ns: 0u64, edit: move start }
+        return CodeReply { seq, win_id, scan: .None, path: move path, kind, diff: .None, took_ns: 0u64, edit: move start, dir: move cwd }
     }
     if !scan {
         let diff: Option<Result<CodeDiff, CodeError>> = if file.len() > 0u64 {
@@ -298,16 +389,29 @@ priv fn code_run_job(move job: CodeJob) -> CodeReply
             .None
         }
         let took_ns: u64 = std.sys.Clock.now().saturating_sub(started)
-        return CodeReply { seq, win_id, scan: .None, path: move path, kind, diff: move diff, took_ns }
+        return CodeReply { seq, win_id, scan: .None, path: move path, kind, diff: move diff, took_ns, dir: move cwd }
     }
     // The process's own `getenv` cannot be called from a task; a snapshot of it can.
-    let found: Result<CodeSnapshot, CodeError> = code_scan(cwd)
+    // A root that stopped being one is not walked up from: the repository around it may be large.
+    let found: Result<CodeSnapshot, CodeError> = if exact && !git_marks(cwd) {
+        .Err(.NoRepository)
+    } else {
+        code_scan(cwd)
+    }
+    let id: Option<std.sys.FileId> = match found {
+        .Ok(snap) => code_folder_id(snap.root),
+        .Err(_) => .None,
+    }
+    // Nor is one whose `.git` is not a repository taken for the one around it.
+    if exact && found is .Ok(_) && id != code_folder_id(cwd) {
+        found = .Err(.NoRepository)
+    }
     let picked: str = ""
     let picked_kind: CodeKind = kind
     let diff: Option<Result<CodeDiff, CodeError>> = .None
     match found {
         .Ok(snap) => {
-            if snap.files.len() > 0u64 {
+            if with_diff && snap.files.len() > 0u64 {
                 let at: u64 = code_find_file(snap.files.view_of(), path, kind) ?? 0u64
                 picked = snap.files[at].path.clone()
                 picked_kind = snap.files[at].kind
@@ -317,7 +421,30 @@ priv fn code_run_job(move job: CodeJob) -> CodeReply
         .Err(_) => {}
     }
     let took_ns: u64 = std.sys.Clock.now().saturating_sub(started)
-    CodeReply { seq, win_id, scan: .Some(move found), path: move picked, kind: picked_kind, diff: move diff, took_ns }
+    CodeReply {
+        seq, win_id, scan: .Some(move found), path: move picked, kind: picked_kind, diff: move diff, took_ns,
+        acted: move acted, dir: move cwd, id,
+    }
+}
+
+/// Whether the repository around `dir` is still the one at `root`.
+priv fn code_is_root(dir: str, root: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let found: Result<str, str> = try { .Ok(code_discover(dir)?.root) } catch {
+        git.Error.NotARepo => .Err(CODE_GONE),
+        std.sys.IoError { .. } => .Err(CODE_GONE),
+        other => .Err(code_git_words(other)),
+    }
+    found is .Ok(at) && at == root
+}
+
+/// Which folder `path` leads to, through any symlink.
+priv fn code_folder_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try {
+        // `stat` describes a link itself; `/.` goes through it.
+        std.sys.Fs.stat("${path}/.")?.file_id()
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
 }
 
 priv fn code_copy_file(f: CodeFile) -> CodeFile {
@@ -330,78 +457,137 @@ priv fn code_copy_file(f: CodeFile) -> CodeFile {
         added: f.added,
         removed: f.removed,
         counted: f.counted,
+        odd: f.odd,
     }
 }
 
-/// The work this view wants done now, if any. `cwd` is the focused pane's directory.
+/// The work this view wants done now, if any: a key that was pressed, the watched repository, the
+/// selected file's diff, the other repositories, the search; one at a time. `cwd` is the focused
+/// pane's directory.
 priv fn code_next_job(mut c: CodeView, win_id: u64, cwd: str, focused: bool, now_ns: u64) -> Option<CodeJob> {
+    // The window follows its pane first; this is for a directory it has not been told of.
     if cwd != c.cwd {
-        c.cwd = cwd.clone()
-        c.seq += 1u64
-        c.phase = CodePhase.Reading
-        c.files.clear()
-        c.items.clear()
-        c.diff.clear()
-        c.root = ""
-        c.branch = ""
-        c.more = 0u64
-        c.selected = 0u64
-        c.list_top = 0u64
-        c.version += 1u64
-        c.busy = false
-        c.want_scan = true
-        c.drawn_path = ""
-        c.ask = .None
-        c.pace = CodePace { at_ns: 0u64, took_ns: 0u64, quiet: 0u64 }
+        let of: Option<PaneId> = c.of
+        let _ = code_follow(mut c, of, cwd, [], 1u64)
     }
     if c.busy {
         return .None
     }
+    c.flight = ""
+    c.searching = false
+    // Focus came back or an editor closed: the watched one is read now. The others have their
+    // timers, and are read at once when those ran out meanwhile.
+    if c.want_scan {
+        c.want_scan = false
+        if code_watched(c) is .Some(w) { c.repos[w].want = true }
+    }
+    let selected: bool = c.selected < c.files.len()
+    let path: str = if selected { c.files[c.selected].path.clone() } else { "" }
+    let kind: CodeKind = if selected { c.files[c.selected].kind } else { CodeKind.Modified }
+    let at: Option<u64> = code_repo_of(c, c.selected)
     if c.ask is .Some(line) {
         c.ask = .None
-        if c.selected < c.files.len() && c.editor is .None {
+        if at is .Some(r) && selected && c.editor is .None {
             c.busy = true
+            c.flight = c.repos[r].dir.clone()
             let file: Vec<CodeFile> = Vec.new<CodeFile>()
             file.push(code_copy_file(c.files[c.selected]))
             return .Some(CodeJob {
                 seq: c.seq,
                 win_id,
-                cwd: c.cwd.clone(),
+                cwd: c.repos[r].dir.clone(),
                 scan: false,
-                path: c.files[c.selected].path.clone(),
-                kind: c.files[c.selected].kind,
-                root: c.root.clone(),
+                path: move path,
+                kind,
+                root: c.repos[r].root.clone(),
                 file: move file,
                 edit: true,
                 line,
             })
         }
     }
-    let next: u64 = code_next_scan_ns(c.pace)
-    let due: bool = focused && next != 0u64 && now_ns >= next
-    let scan: bool = c.want_scan || due
-    if !scan && !(c.want_diff && c.selected < c.files.len()) {
-        return .None
+    if c.acts.try_remove(0u64) is .Some(act) {
+        c.busy = true
+        let commit: bool = act.op is .Commit
+        let repo: Option<u64> = code_repo_at_root(c.repos.view_of(), act.root)
+        let dir: str = match repo {
+            .Some(r) => c.repos[r].dir.clone(),
+            .None => act.root.clone(),
+        }
+        let exact: bool = match repo {
+            .Some(r) => !(c.repos[r].source is .Pane),
+            .None => true,
+        }
+        let shown: bool = repo is .Some(_) && repo == at
+        if !commit {
+            // It reads again as soon as `git` is done.
+            if repo is .Some(r) { c.repos[r].want = false }
+            if shown || at is .None { c.want_diff = false }
+            c.stirred = false
+        }
+        c.flight = dir.clone()
+        return .Some(CodeJob {
+            seq: c.seq, win_id, cwd: move dir, scan: !commit,
+            path: if shown { move path } else { act.path.clone() },
+            kind: if shown { kind } else { act.kind },
+            root: act.root.clone(), file: [], exact, with_diff: shown || at is .None, act: .Some(move act),
+        })
     }
-    let path: str = if c.selected < c.files.len() { c.files[c.selected].path.clone() } else { "" }
-    let file: Vec<CodeFile> = Vec.new<CodeFile>()
-    if !scan {
+    let next: Option<u64> = code_next_repo(c, focused, now_ns)
+    // The diff of a file just selected goes before the other repositories are read.
+    if c.want_diff && selected && at is .Some(r) && next != .Some(r) {
+        let file: Vec<CodeFile> = Vec.new<CodeFile>()
         file.push(code_copy_file(c.files[c.selected]))
+        c.want_diff = false
+        c.busy = true
+        c.flight = c.repos[r].dir.clone()
+        return .Some(CodeJob {
+            seq: c.seq, win_id, cwd: c.repos[r].dir.clone(), scan: false, path: move path, kind,
+            root: c.repos[r].root.clone(), file: move file,
+        })
     }
-    let kind: CodeKind = if c.selected < c.files.len() { c.files[c.selected].kind } else { CodeKind.Modified }
-    if scan {
-        c.want_scan = false
-        c.stirred = false
+    if next is .Some(i) {
+        let with_diff: bool = c.files.len() == 0u64 || at == .Some(i)
+        c.repos[i].want = false
+        if code_watched(c) == .Some(i) { c.stirred = false }
+        if with_diff { c.want_diff = false }
+        c.busy = true
+        c.flight = c.repos[i].dir.clone()
+        return .Some(CodeJob {
+            seq: c.seq, win_id, cwd: c.repos[i].dir.clone(), scan: true, path: move path, kind,
+            root: c.repos[i].root.clone(), file: [], exact: !(c.repos[i].source is .Pane), with_diff,
+        })
     }
-    c.want_diff = false
-    c.busy = true
-    .Some(CodeJob { seq: c.seq, win_id, cwd: c.cwd.clone(), scan, path: move path, kind, root: c.root.clone(), file: move file })
+    if code_search_due(c) {
+        c.busy = true
+        c.searching = true
+        return .Some(CodeJob {
+            seq: c.seq, win_id, cwd: c.cwd.clone(), scan: false, path: "", kind, root: "", file: [],
+            below: true,
+        })
+    }
+    .None
 }
 
-/// When the view next wants to wake the window: never while it has no timer to run.
+priv fn code_repo_at_root(repos: [CodeRepo], root: str) -> Option<u64> {
+    for i in 0u64..repos.len {
+        if repos[i].root == root && !repos[i].shadowed { return .Some(i) }
+    }
+    .None
+}
+
+/// When the view next wants to wake the window: at once for work already waiting, never while it
+/// has no timer to run.
 priv fn code_deadline_ns(c: CodeView, focused: bool) -> Option<u64> {
-    let next: u64 = code_next_scan_ns(c.pace)
-    if !focused || c.busy || next == 0u64 { .None } else { .Some(next) }
+    if c.busy { return .None }
+    if code_pending(c) { return .Some(0u64) }
+    if !focused { return .None }
+    let first: Option<u64> = .None
+    for i in 0u64..c.repos.len() {
+        let due: u64 = code_due_ns(c, i)
+        if due != 0u64 && (first ?? std.u64.MAX) > due { first = .Some(due) }
+    }
+    first
 }
 
 priv fn code_files_eq(a: [CodeFile], b: [CodeFile]) -> bool {
@@ -411,7 +597,7 @@ priv fn code_files_eq(a: [CodeFile], b: [CodeFile]) -> bool {
     for i in 0u64..a.len() {
         if a[i].path != b[i].path || !(a[i].kind == b[i].kind) || a[i].staged != b[i].staged
             || a[i].unstaged != b[i].unstaged || a[i].added != b[i].added || a[i].removed != b[i].removed
-            || a[i].counted != b[i].counted
+            || a[i].counted != b[i].counted || a[i].odd != b[i].odd
         {
             return false
         }
@@ -426,62 +612,84 @@ priv fn code_note_diff(path: str, note: str) -> CodeDiff {
     CodeDiff { path: path.clone(), rows: move rows, spans: Vec.new<syntax.Span>() }
 }
 
+/// Takes a scan of repository `r` in. True when what it holds changed.
+priv fn code_take_scan(mut c: CodeView, r: u64, move found: Result<CodeSnapshot, CodeError>, id: Option<std.sys.FileId>, rows: u64) -> bool {
+    let was: Option<CodeAt> = code_at(c)
+    let changed: bool = match move found {
+        .Ok(snap) => {
+            let CodeSnapshot { root, branch, files, more, note, .. } = move snap
+            // The entry now stands for another repository: nothing waiting for the old one is done.
+            if c.repos[r].phase is .Ready && root != c.repos[r].root {
+                for i in 0u64..c.acts.len() {
+                    if c.acts[i].root == c.repos[r].root { c.acts[i].gone = true }
+                }
+                c.ask = .None
+            }
+            let other: bool = !(c.repos[r].phase is .Ready) || root != c.repos[r].root
+                || branch != c.repos[r].branch || more != c.repos[r].more || note != c.repos[r].note
+                || id != c.repos[r].id
+                || (!c.repos[r].shadowed && !code_files_eq(c.repos[r].files.view_of(), files.view_of()))
+            if other {
+                c.repos[r].root = move root
+                c.repos[r].branch = move branch
+                c.repos[r].files = move files
+                c.repos[r].more = more
+                c.repos[r].note = move note
+                c.repos[r].id = id
+                c.repos[r].phase = CodePhase.Ready
+            }
+            other
+        }
+        .Err(err) => {
+            let phase: CodePhase = match move err {
+                .NoRepository => CodePhase.NoRepository,
+                .Failed(why) => CodePhase.Failed(move why),
+            }
+            let same: bool = match (c.repos[r].phase, phase) {
+                (.NoRepository, .NoRepository) => true,
+                (.Failed(a), .Failed(b)) => a == b,
+                _ => false,
+            }
+            if !same {
+                c.repos[r].phase = move phase
+                c.repos[r].files.clear()
+                c.repos[r].more = 0u64
+                c.repos[r].note = ""
+                c.repos[r].id = .None
+            }
+            !same
+        }
+    }
+    if changed {
+        code_relist(mut c, move was, rows)
+    }
+    changed
+}
+
 /// Takes a reply in. True when the window has to be drawn again.
 priv fn code_apply(mut c: CodeView, move reply: CodeReply, list_rows: u64, now_ns: u64) -> bool {
-    let CodeReply { seq, scan, path, kind, diff, took_ns, .. } = move reply
+    let CodeReply { seq, scan, path, kind, diff, took_ns, dir, id, below, .. } = move reply
     if seq != c.seq {
         return false
     }
     c.busy = false
-    let changed: bool = false
-    let scanned: bool = scan is .Some(_)
-    if move scan is .Some(found) {
-        match move found {
-            .Ok(snap) => {
-                let CodeSnapshot { root, branch, files, more, .. } = move snap
-                changed = !(c.phase is .Ready) || root != c.root || branch != c.branch || more != c.more
-                    || !code_files_eq(c.files.view_of(), files.view_of())
-                if changed {
-                    let at: u64 = std.num.min(c.selected, files.len().saturating_sub(1u64))
-                    if c.selected < c.files.len() {
-                        at = code_find_file(files.view_of(), c.files[c.selected].path, c.files[c.selected].kind) ?? at
-                    }
-                    c.items = code_items(files.view_of(), more)
-                    c.files = move files
-                    c.selected = at
-                    c.more = more
-                    c.root = move root
-                    c.branch = move branch
-                    c.phase = CodePhase.Ready
-                    code_reveal(mut c, list_rows)
-                }
-                if c.files.len() == 0u64 && c.diff.len() > 0u64 {
-                    c.diff.clear()
-                    c.version += 1u64
-                }
-            }
-            .Err(err) => {
-                let phase: CodePhase = match move err {
-                    .NoRepository => CodePhase.NoRepository,
-                    .Failed(why) => CodePhase.Failed(move why),
-                }
-                let same: bool = match (c.phase, phase) {
-                    (.NoRepository, .NoRepository) => true,
-                    (.Failed(a), .Failed(b)) => a == b,
-                    _ => false,
-                }
-                changed = !same
-                if changed {
-                    c.phase = move phase
-                    c.files.clear()
-                    c.items.clear()
-                    c.diff.clear()
-                    c.version += 1u64
-                }
-            }
-        }
+    if move below is .Some(dirs) {
+        c.searched = true
+        code_add_found(mut c, dirs.view_of())
+        // Even with nothing found: the view stops saying it is reading.
+        return true
     }
-    let wanted: bool = c.selected < c.files.len() && c.files[c.selected].path == path && c.files[c.selected].kind == kind
+    let changed: bool = false
+    if move scan is .Some(found) {
+        let .Some(r) = code_repo_index(c.repos.view_of(), dir) else { return false }
+        let watched: bool = code_watched(c) == .Some(r)
+        changed = code_take_scan(mut c, r, move found, id, list_rows)
+        let still: bool = !changed && !(watched && c.stirred)
+        let quiet: u64 = if still { c.repos[r].pace.quiet + 1u64 } else { 0u64 }
+        c.repos[r].pace = CodePace { at_ns: now_ns, took_ns, quiet }
+    }
+    let wanted: bool = c.selected < c.files.len() && c.files[c.selected].path == path
+        && c.files[c.selected].kind == kind && c.at_dir == dir
     if move diff is .Some(found) {
         if wanted {
             let next: CodeDiff = match move found {
@@ -500,10 +708,6 @@ priv fn code_apply(mut c: CodeView, move reply: CodeReply, list_rows: u64, now_n
     }
     if c.selected < c.files.len() && c.diff.len() == 0u64 && !wanted {
         c.want_diff = true
-    }
-    if scanned {
-        let quiet: u64 = if changed || c.stirred { 0u64 } else { c.pace.quiet + 1u64 }
-        c.pace = CodePace { at_ns: now_ns, took_ns, quiet }
     }
     changed
 }
@@ -668,7 +872,9 @@ priv fn code_sync(mut win: BtWin, now_ns: u64) {
     let cols: u64 = win.model.code[0u64].pane[0u64].term.size().cols
     let drawn: CodeRender = code_render(win.model.code[0u64].diff[0u64], cols, next.colors)
     win.model.code[0u64].pane[0u64].feed(drawn.bytes.view_of(), now_ns, mut actions)
-    let CodeRender { row_line, changes, lines, .. } = move drawn
+    // Its cells hold other text now, and that is what a copy would take.
+    win.model.code[0u64].pane[0u64].term.clear_selection()
+    let CodeRender { row_line, changes, lines, line_from, gutter, .. } = move drawn
     let top: u64 = match anchor {
         .Some(at) => if !same_rows {
             code_anchor_top(win.model.code[0u64].diff[0u64], row_line.view_of(), lines, at)
@@ -687,6 +893,8 @@ priv fn code_sync(mut win: BtWin, now_ns: u64) {
     win.model.code[0u64].shown = move shown
     win.model.code[0u64].row_line = move row_line
     win.model.code[0u64].changes = move changes
+    win.model.code[0u64].line_from = move line_from
+    win.model.code[0u64].gutter = gutter
     win.model.code[0u64].drawn_path = move diff_path
     win.model.code[0u64].drawn = .Some(next)
 }
@@ -721,7 +929,7 @@ priv fn code_next_change(changes: [u32], at: Option<u64>, top: u64, dir: i64) ->
 
 /// What a plain key asks of the view.
 @derive(Copy, Eq)
-priv enum CodeKey { File(i64), Change(i64), Page(i64), Edit }
+priv enum CodeKey { File(i64), Change(i64), Page(i64), Repo(i64), Edit, Act(CodeOp) }
 
 /// Named keys come as `EV_KEY`, letters as `EV_TEXT`; a chord is never one of these.
 priv fn code_plain_key(ev: ui.engine.HostEvent, mods: vt.KeyMods) -> Option<CodeKey> {
@@ -741,7 +949,12 @@ priv fn code_plain_key(ev: ui.engine.HostEvent, mods: vt.KeyMods) -> Option<Code
         if ev.b == 107i32 { return .Some(CodeKey.File(-1i64)) }
         if ev.b == 110i32 { return .Some(CodeKey.Change(1i64)) }
         if ev.b == 112i32 { return .Some(CodeKey.Change(-1i64)) }
+        if ev.b == 91i32 { return .Some(CodeKey.Repo(-1i64)) }
+        if ev.b == 93i32 { return .Some(CodeKey.Repo(1i64)) }
         if ev.b == 101i32 && !repeat { return .Some(CodeKey.Edit) }
+        if ev.b == 115i32 && !repeat { return .Some(CodeKey.Act(.Stage)) }
+        if ev.b == 117i32 && !repeat { return .Some(CodeKey.Act(.Unstage)) }
+        if ev.b == 99i32 && !repeat { return .Some(CodeKey.Act(.Commit)) }
     }
     .None
 }
@@ -764,18 +977,52 @@ priv fn code_takes(win: BtWin, ev: ui.engine.HostEvent) -> bool {
 
 /// Gives one input to the diff pane. Nothing it would send to a shell goes anywhere: it has none.
 priv fn code_pane_input(mut win: BtWin, inp: ui.terminal.PaneInput, now_ns: u64) needs { ui.WindowHost } {
+    if code_pane_take(mut win, inp, now_ns) is .Some(text) {
+        let _ = win.sh.clipboard_write(text)
+    }
+}
+
+/// [[code_pane_input]] without the clipboard: what the input copies.
+priv fn code_pane_take(mut win: BtWin, inp: ui.terminal.PaneInput, now_ns: u64) -> Option<str> {
     if win.model.code.len() == 0u64 || win.model.code[0u64].pane.len() == 0u64 {
-        return
+        return .None
     }
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    // The find bar copies what was typed into it, not the diff.
+    let query: bool = inp is .Copy && (match win.model.code[0u64].pane[0u64].overlay {
+        .Find(find) => find.all_selected && find.query.len() > 0u64,
+        _ => false,
+    })
+    win.model.code[0u64].pane[0u64].copy_on_select = win.model.cfg.copy_on_select
     win.model.code[0u64].pane[0u64].handle_input(inp, now_ns, mut actions)
     win.model.dirty = true
+    let copied: Option<str> = .None
     for act in move actions {
         match move act {
-            .CopyText(text) => { let _ = win.sh.clipboard_write(text) }
+            .CopyText(text) => {
+                // The pane's own text has the line numbers and signs in it.
+                let out: str = if query { move text } else { code_selected_source(win.model.code[0u64]) }
+                if !out.is_empty() { copied = .Some(move out) }
+            }
             _ => {}
         }
     }
+    move copied
+}
+
+/// The file text under the diff pane's selection; nothing while the pane shows an older diff.
+priv fn code_selected_source(c: CodeView) -> str {
+    let current: bool = c.drawn is .Some(d) && d.version == c.version
+    if !current || c.pane.len() == 0u64 || c.diff.len() == 0u64 {
+        return ""
+    }
+    let .Some(sel) = c.pane[0u64].term.selection() else { return "" }
+    let .Some((top, left, bottom, right)) = c.pane[0u64].term.primary.selection_cells(sel) else { return "" }
+    code_copy_text(
+        c.diff[0u64].rows.view_of(), c.row_line.view_of(), c.line_from.view_of(), c.gutter,
+        CodeCells { top, left, bottom, right, block: sel.kind is vt.SelectionKind.Block },
+        c.pane[0u64].term.size().cols,
+    )
 }
 
 priv fn code_translate(
@@ -811,6 +1058,23 @@ priv fn code_ask_edit(mut c: CodeView) {
     }
 }
 
+/// The first file of the next or previous repository from file `at`; `owner` says whose each is.
+priv fn code_next_in(owner: [u64], at: u64, dir: i64) -> Option<u64> {
+    if at >= owner.len { return .None }
+    if dir > 0i64 {
+        for i in at + 1u64..owner.len {
+            if owner[i] != owner[at] { return .Some(i) }
+        }
+        return .None
+    }
+    let i: u64 = at
+    while i > 0u64 && owner[i - 1u64] == owner[at] { i -= 1u64 }
+    if i == 0u64 { return .None }
+    let before: u64 = owner[i - 1u64]
+    while i > 0u64 && owner[i - 1u64] == before { i -= 1u64 }
+    .Some(i)
+}
+
 /// Carries out a key. Returns the toast to show, if it wants one.
 priv fn code_do(mut win: BtWin, key: CodeKey) -> Option<str> {
     if win.model.code.len() == 0u64 {
@@ -821,7 +1085,13 @@ priv fn code_do(mut win: BtWin, key: CodeKey) -> Option<str> {
     match key {
         .File(dir) => {
             let at: u64 = win.model.code[0u64].selected
-            let next: u64 = if dir < 0i64 { at.saturating_sub(1u64) } else { at + 1u64 }
+            let next: u64 = if at == CODE_NO_FILE {
+                code_from_none(win.model.code[0u64], dir, false) ?? CODE_NO_FILE
+            } else if dir < 0i64 {
+                at.saturating_sub(1u64)
+            } else {
+                at + 1u64
+            }
             if code_select(mut win.model.code[0u64], next, rows) {
                 win.model.dirty = true
             }
@@ -850,7 +1120,19 @@ priv fn code_do(mut win: BtWin, key: CodeKey) -> Option<str> {
                 }
             }
         }
+        .Repo(dir) => {
+            let at: u64 = win.model.code[0u64].selected
+            let to: Option<u64> = if at == CODE_NO_FILE {
+                code_from_none(win.model.code[0u64], dir, true)
+            } else {
+                code_next_in(win.model.code[0u64].owner.view_of(), at, dir)
+            }
+            if to is .Some(file) && code_select(mut win.model.code[0u64], file, rows) {
+                win.model.dirty = true
+            }
+        }
         .Edit => code_ask_edit(mut win.model.code[0u64]),
+        .Act(op) => return code_ask_act(mut win.model.code[0u64], op),
     }
     .None
 }
@@ -978,6 +1260,7 @@ priv fn code_toggle(mut win: BtWin) needs { ui.WindowHost } {
             win.model.code.push(CodeView {})
         }
         win.model.code[0u64].want_scan = true
+        win.model.code[0u64].reopen = true
     } else {
         if win.model.code.len() > 0u64 {
             win.model.code[0u64].pressing = false
@@ -1007,6 +1290,20 @@ priv fn code_counts(f: CodeFile) -> (str, str) {
     } else {
         (if f.added > 0u32 { "+${f.added}" } else { "" }, if f.removed > 0u32 { "−${f.removed}" } else { "" })
     }
+}
+
+/// The list's mark: all staged, partly staged, or neither.
+priv fn code_staged_mark(staged: bool, unstaged: bool) -> str {
+    if !staged { " " } else if unstaged { "◐" } else { "●" }
+}
+
+/// How many files have something staged, for the header; `+` when the list is cut short.
+priv fn code_staged_count(files: [CodeFile], more: u64) -> str {
+    let n: u64 = 0u64
+    for i in 0u64..files.len {
+        if files[i].staged { n += 1u64 }
+    }
+    if n == 0u64 { "" } else { "$n${if more > 0u64 { "+" } else { "" }} staged" }
 }
 
 priv fn code_label(mut v: ui.View<BtMsg>, key: str, text: str, color: ui.Color, size: f32, face: u8) {
@@ -1128,23 +1425,47 @@ priv fn code_draw_list(c: CodeView, pal: ChPalette, l: CodeLayout, ground: ui.Co
     }) { mut v =>
         // Only the lines in sight are made, however long the list is.
         let end: u64 = std.num.min(c.items.len(), c.list_top + l.list_rows)
+        let first_head: u64 = code_first_head(c.items.view_of())
         for i in c.list_top..end {
             let is_file: bool = c.items[i].is_file
             let selected: bool = is_file && c.items[i].file == c.selected
-            let bg: ui.Color = if selected { filled(pal, ch_bg(pal, 1.0), FILL_ON) } else { ui.Color.clear() }
+            // A repository's heading sits on a faint band, which tells it from the titles under it.
+            let bg: ui.Color = if selected {
+                filled(pal, ch_bg(pal, 1.0), FILL_ON)
+            } else if c.items[i].head {
+                filled(pal, ch_bg(pal, 1.0), FILL_HOVER)
+            } else {
+                ui.Color.clear()
+            }
             let row: ui.StyleId = v.style(ui.Style { bg: .Some(bg), radius: 6.0, clip_children: true })
-            v.row("code_item$i", ui.Box {
+            let box: ui.Box = ui.Box {
                 h: .Fixed { pt: CODE_ROW_H_PT }, gap: 6.0, align: .Center,
                 pad: ui.Insets.xy(6.0, 0.0), style: row,
-            }) { mut v =>
-                if !is_file {
+            }
+            if c.items[i].head {
+                // Space between repositories, out of the line's own height so that lines stay where a
+                // click expects them; under the first, which has none to part from.
+                box.h = .Fixed { pt: CODE_ROW_H_PT - CODE_HEAD_GAP_PT }
+                v.col("code_item$i", ui.Box { h: .Fixed { pt: CODE_ROW_H_PT }, gap: 0.0 }) { mut v =>
+                    if i > first_head { code_draw_gap(mut v) }
+                    v.row("head", box) { mut v => code_draw_head(c.repos[c.items[i].repo], pal, l, mut v) }
+                    if i == first_head { code_draw_gap(mut v) }
+                }
+                continue
+            }
+            v.row("code_item$i", box) { mut v =>
+                if c.items[i].bad {
+                    let room: f32 = l.list_w - CODE_LIST_PAD_PT * 2.0 - 12.0 - 2.0
+                    let why: str = code_fit_text(mut v, c.items[i].title, room, 11.5, ui.FACE_REGULAR)
+                    code_label(mut v, "why", why, code_kind_mark(pal, CodeKind.Deleted).1, 11.5, ui.FACE_REGULAR)
+                } else if !is_file {
                     code_label(mut v, "title", c.items[i].title, ch_muted(pal), 11.5, ui.FACE_SEMIBOLD)
                 } else {
                     let at: u64 = c.items[i].file
                     let (mark, ink) = code_kind_mark(pal, c.files[at].kind)
                     v.text_box("mark", mark, .Fixed { pt: 12.0 }, .Hug, ch_text_style(mut v, ink, 12.0, ui.FACE_SEMIBOLD))
                     let (plus, minus) = code_counts(c.files[at])
-                    let dot: str = if c.files[at].staged { "●" } else { " " }
+                    let dot: str = code_staged_mark(c.files[at].staged, c.files[at].unstaged)
                     // The list's and the row's padding, the mark, the gap after it, and two points to spare.
                     let room: f32 = l.list_w - CODE_LIST_PAD_PT * 2.0 - 12.0 - 12.0 - 6.0 - 2.0
                         - code_room_of(mut v, plus, 11.0, ui.FACE_REGULAR, 6.0)
@@ -1165,25 +1486,114 @@ priv fn code_draw_list(c: CodeView, pal: ChPalette, l: CodeLayout, ground: ui.Co
     }
 }
 
+priv fn code_draw_gap(mut v: ui.View<BtMsg>) {
+    v.rect("gap", ui.Box { h: .Fixed { pt: CODE_HEAD_GAP_PT } })
+    v.decorative()
+}
+
+/// The line of the first heading, or the number of lines when there is none.
+priv fn code_first_head(items: [CodeItem]) -> u64 {
+    for i in 0u64..items.len {
+        if items[i].head { return i }
+    }
+    items.len
+}
+
+/// `text`, made safe, with its middle cut to fit `room`.
+priv fn code_fit_text(mut v: ui.View<BtMsg>, text: str, room: f32, size: f32, face: u8) -> str {
+    let font: ui.Font = ui.Font.sized(size, face)
+    let clean: str = dm_sanitize_line_bounded(text, 512u64, true)
+    if v.measure_text(clean, font) <= room { return clean }
+    code_cut_name(clean, std.f32.max(0.0, room), |s: str| -> f32 { v.measure_text(s, font) })
+}
+
+/// The `+` and `−` of all a repository's files, and how many have something staged.
+priv fn code_totals(files: [CodeFile]) -> (str, str, str) {
+    let added: u64 = 0u64
+    let removed: u64 = 0u64
+    let staged: u64 = 0u64
+    for i in 0u64..files.len {
+        added += files[i].added.to_u64()
+        removed += files[i].removed.to_u64()
+        if files[i].staged { staged += 1u64 }
+    }
+    (
+        if added > 0u64 { "+${added}" } else { "" },
+        if removed > 0u64 { "−${removed}" } else { "" },
+        if staged > 0u64 { "●${staged}" } else { "" },
+    )
+}
+
+/// A repository's heading: its name, branch, lines added and removed, and files staged.
+priv fn code_draw_head(r: CodeRepo, pal: ChPalette, l: CodeLayout, mut v: ui.View<BtMsg>) {
+    let (plus, minus, staged) = code_totals(r.files.view_of())
+    let room: f32 = l.list_w - CODE_LIST_PAD_PT * 2.0 - 12.0 - 2.0 - 6.0
+        - code_room_of(mut v, plus, 11.0, ui.FACE_REGULAR, 6.0)
+        - code_room_of(mut v, minus, 11.0, ui.FACE_REGULAR, 6.0)
+        - code_room_of(mut v, staged, 10.0, ui.FACE_REGULAR, 6.0)
+    let branch_w: f32 = code_room_of(mut v, r.branch, 11.0, ui.FACE_REGULAR, 6.0)
+    // The name first; the branch has what is left, and a little is kept for it.
+    let (folder, name) = code_path_parts(mut v, r.name, room - std.f32.min(branch_w, 56.0), 12.5, ui.FACE_SEMIBOLD)
+    code_draw_path(mut v, pal, folder, name, ch_ink(pal), 12.5, ui.FACE_SEMIBOLD, false)
+    let left: f32 = room - code_room_of(mut v, folder, 12.5, ui.FACE_SEMIBOLD, 0.0)
+        - code_room_of(mut v, name, 12.5, ui.FACE_SEMIBOLD, 6.0)
+    if left > 24.0 && !r.branch.is_empty() {
+        code_label(mut v, "branch", code_fit_text(mut v, r.branch, left, 11.0, ui.FACE_REGULAR), ch_muted(pal), 11.0, ui.FACE_REGULAR)
+    }
+    v.rect("gap", ui.Box { w: .Fill })
+    v.decorative()
+    if !plus.is_empty() {
+        code_label(mut v, "plus", plus, code_kind_mark(pal, CodeKind.Added).1, 11.0, ui.FACE_REGULAR)
+    }
+    if !minus.is_empty() {
+        code_label(mut v, "minus", minus, code_kind_mark(pal, CodeKind.Deleted).1, 11.0, ui.FACE_REGULAR)
+    }
+    if !staged.is_empty() {
+        code_label(mut v, "staged", staged, ch_accent(pal, 1.0), 10.0, ui.FACE_REGULAR)
+    }
+}
+
+/// The repository the header speaks of: the running editor's, else the selected file's.
+priv fn code_header_repo(c: CodeView) -> Option<u64> {
+    if c.editor is .Some(run) { return code_repo_at_root(c.repos.view_of(), run.root) }
+    // With nothing selected no key acts, and no repository is named as if one would.
+    if c.selected == CODE_NO_FILE && !c.files.is_empty() { return .None }
+    code_watched(c)
+}
+
 priv fn code_draw_header(c: CodeView, pal: ChPalette, l: CodeLayout, ground: ui.Color, mut v: ui.View<BtMsg>) {
     let style: ui.StyleId = v.style(ui.Style { bg: .Some(ground), clip_children: true })
     v.row("code_header", ui.Box {
         h: .Fixed { pt: CODE_HEADER_H_PT }, gap: 10.0, align: .Center,
         pad: ui.Insets.xy(12.0, 0.0), style,
     }) { mut v =>
-        let place: str = if l.list_w <= 0.0 { "${c.selected + 1u64}/${c.files.len()}" } else { "" }
+        let place: str = if l.list_w <= 0.0 && c.selected < c.files.len() { "${c.selected + 1u64}/${c.files.len()}" } else { "" }
         if !place.is_empty() {
             code_label(mut v, "place", place, ch_muted(pal), 12.0, ui.FACE_REGULAR)
         }
-        let branch: str = ch_sanitize_long_middle(c.branch, 28u64)
+        let branch: str = ""
+        let count: str = ""
+        if code_header_repo(c) is .Some(r) {
+            branch = ch_sanitize_long_middle(c.repos[r].branch, 28u64)
+            // With several repositories listed, which one `s`, `u` and `c` would act on.
+            if code_headed(c.repos.view_of()) && !c.repos[r].name.is_empty() {
+                let name: str = ch_sanitize_long_middle(c.repos[r].name, 28u64)
+                branch = if branch.is_empty() { name } else { "${name} · ${branch}" }
+            }
+            if l.pane.w >= 420.0 {
+                count = code_staged_count(c.repos[r].files.view_of(), c.repos[r].more)
+            }
+        }
         // Both paddings, the gaps around the spacer, the branch, and two points to spare.
         let room: f32 = l.pane.w - 24.0 - 20.0 - 2.0 - code_room_of(mut v, branch, 12.0, ui.FACE_REGULAR, 0.0)
+            - code_room_of(mut v, count, 12.0, ui.FACE_REGULAR, 10.0)
             - code_room_of(mut v, place, 12.0, ui.FACE_REGULAR, 10.0)
         if c.editor is .Some(run) {
-            room -= code_room_of(mut v, "editing", 12.0, ui.FACE_REGULAR, 10.0)
+            let doing: str = if run.commit { "committing" } else { "editing" }
+            room -= code_room_of(mut v, doing, 12.0, ui.FACE_REGULAR, 10.0)
             let (folder, name) = code_path_parts(mut v, run.label, room, 13.0, ui.FACE_SEMIBOLD)
             code_draw_path(mut v, pal, folder, name, ch_ink(pal), 13.0, ui.FACE_SEMIBOLD, false)
-            code_label(mut v, "editing", "editing", ch_accent(pal, 1.0), 12.0, ui.FACE_REGULAR)
+            code_label(mut v, "editing", doing, ch_accent(pal, 1.0), 12.0, ui.FACE_REGULAR)
         } else if c.selected < c.files.len() {
             let (mark, ink) = code_kind_mark(pal, c.files[c.selected].kind)
             code_label(mut v, "mark", mark, ink, 12.0, ui.FACE_SEMIBOLD)
@@ -1215,27 +1625,65 @@ priv fn code_draw_header(c: CodeView, pal: ChPalette, l: CodeLayout, ground: ui.
         }
         v.rect("gap", ui.Box { w: .Fill })
         v.decorative()
+        if !count.is_empty() {
+            code_label(mut v, "staged_count", count, ch_accent(pal, 1.0), 12.0, ui.FACE_REGULAR)
+        }
         code_label(mut v, "branch", branch, ch_muted(pal), 12.0, ui.FACE_REGULAR)
     }
 }
 
-/// The heading and the detail of a view with no diff to show.
-priv fn code_empty_text(c: CodeView) -> (str, str) {
-    match c.phase {
-        .Reading => ("Reading…", ""),
-        .NoRepository => ("No repository here", c.cwd.clone()),
-        .Failed(why) => ("Could not read the repository", why.clone()),
-        .Ready => if c.files.len() == 0u64 { ("Nothing changed", c.branch.clone()) } else { ("Reading…", "") },
+/// The heading, the detail and a hint for a view with no diff to show.
+priv fn code_empty_text(c: CodeView) -> (str, str, str) {
+    let reading: (str, str, str) = ("Reading…", "", "")
+    if c.selected == CODE_NO_FILE && !c.files.is_empty() {
+        return ("Nothing selected", "The file you were on has left the list", "j or k chooses a file")
+    }
+    // Until everything known has been read and the folders below searched, say nothing final.
+    if c.repos.any(|r: CodeRepo| -> bool { !r.shadowed && r.phase is .Reading }) { return reading }
+    match code_phase(c) {
+        .Reading => reading,
+        .Failed(why) => ("Could not read the repository", why.clone(), ""),
+        .NoRepository => if !c.searched { reading } else {
+            ("No repository known yet", c.cwd.clone(), "An agent's repositories show here once it works in them")
+        },
+        .Ready => {
+            // Changes may be where the walk could not look.
+            for i in 0u64..c.repos.len() {
+                if !c.repos[i].shadowed && !c.repos[i].note.is_empty() && c.files.len() == 0u64 {
+                    return ("No changes in what could be read", c.repos[i].note.clone(), "")
+                }
+            }
+            if c.files.len() > 0u64 || !c.searched { return reading }
+            let n: u64 = 0u64
+            let one: u64 = 0u64
+            for i in 0u64..c.repos.len() {
+                if !c.repos[i].shadowed && c.repos[i].phase is .Ready {
+                    n += 1u64
+                    one = i
+                }
+            }
+            if n != 1u64 { return ("Nothing changed", "in ${n} repositories", "") }
+            let r = c.repos.view_of()
+            let at: str = if code_is_own(r, r[one]) {
+                r[one].branch.clone()
+            } else {
+                "${code_heading_names([r[one].root.clone()])[0u64]} · ${r[one].branch}"
+            }
+            ("Nothing changed", at, "")
+        }
     }
 }
 
 priv fn code_draw_empty(c: CodeView, pal: ChPalette, ground: ui.Color, mut v: ui.View<BtMsg>) {
     let style: ui.StyleId = v.style(ui.Style { bg: .Some(ground), clip_children: true })
-    let (title, detail) = code_empty_text(c)
+    let (title, detail, hint) = code_empty_text(c)
     v.col("code_empty", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, style }) { mut v =>
         code_label(mut v, "title", title, ch_quiet(pal), 14.0, ui.FACE_SEMIBOLD)
         if !detail.is_empty() {
             code_label(mut v, "detail", ch_sanitize_long_middle(detail, 72u64), ch_muted(pal), 12.0, ui.FACE_REGULAR)
+        }
+        if !hint.is_empty() {
+            code_label(mut v, "hint", hint, ch_muted(pal), 11.5, ui.FACE_REGULAR)
         }
     }
 }
@@ -1250,7 +1698,10 @@ priv fn code_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
         .Some(id) => bt_find_pane_idx(m.panes.view_of(), id),
         .None => .None,
     }
-    if m.code[0u64].files.len() == 0u64 && editor is .None {
+    // A list of headings and errors alone is still a list.
+    if m.code[0u64].files.len() == 0u64 && editor is .None && !code_headed(m.code[0u64].repos.view_of())
+        && !m.code[0u64].repos.any(|r: CodeRepo| -> bool { !r.shadowed && !r.note.is_empty() })
+    {
         code_draw_empty(m.code[0u64], pal, ground, mut v)
         return
     }

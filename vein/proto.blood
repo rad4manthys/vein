@@ -20,6 +20,9 @@ priv const VS_STOP: u8 = 2u8
 /// One agent event; only the agent socket takes it (`docs/AGENT-EVENTS.md`).
 priv const VS_AGENT: u8 = 3u8
 priv const VS_MAX_AGENT: u64 = 512u64
+/// The same event with the roots of repositories after it (`agent_repos.blood`).
+priv const VS_AGENT_REPOS: u8 = 4u8
+priv const VS_MAX_AGENT_REPOS: u64 = 16_384u64
 priv const VS_MAX_TOKEN: u64 = 64u64
 priv const VS_MAX_OWNER: u64 = 200u64
 priv const VS_ACCEPTED: u8 = 10u8
@@ -49,6 +52,7 @@ priv struct VsAgentEvent {
     cue: AgentCue = AgentCue.Plain,
     /// Hash of who asked or finished; the names themselves are not sent.
     asker: u64 = 0u64,
+    repos: Vec<AgentRoot> = [],
 }
 
 priv fn vs_encode_agent(ev: VsAgentEvent) -> std.bytes.Bytes {
@@ -78,16 +82,21 @@ priv fn vs_encode_agent(ev: VsAgentEvent) -> std.bytes.Bytes {
     body.push_u32_le((ev.asker & 0xFFFF_FFFFu64).to_u32())
     body.push_u32_le((ev.asker >> 32u64).to_u32())
     vs_put_str(mut body, ev.owner)
-    vs_frame(VS_AGENT, body)
+    let kind: u8 = agent_repos_put(mut body, ev.repos.view_of())
+    vs_frame(kind, body)
 }
 
 priv fn vs_decode_agent(body: [u8]) -> VsAgentEvent fails { VsBad } {
-    if body.len > VS_MAX_AGENT {
+    if body.len > VS_MAX_AGENT_REPOS {
         fail VsBad { why: "frame too large" }
     }
     let r: VsReader = VsReader { at: 0u64 }
-    if vs_take_head(body, mut r)? != VS_AGENT {
+    let kind: u8 = vs_take_head(body, mut r)?
+    if kind != VS_AGENT && kind != VS_AGENT_REPOS {
         fail VsBad { why: "unknown request" }
+    }
+    if kind == VS_AGENT && body.len > VS_MAX_AGENT {
+        fail VsBad { why: "frame too large" }
     }
     let token: str = vs_take_str(body, mut r, VS_MAX_TOKEN)?
     let at_ns: u64 = vs_take_uint(body, mut r, 8u64)?
@@ -110,10 +119,11 @@ priv fn vs_decode_agent(body: [u8]) -> VsAgentEvent fails { VsBad } {
     }
     let asker: u64 = vs_take_uint(body, mut r, 8u64)?
     let owner: str = vs_take_str(body, mut r, VS_MAX_OWNER)?
+    let repos: Vec<AgentRoot> = if kind == VS_AGENT_REPOS { agent_repos_take(body, mut r)? } else { Vec.new<AgentRoot>() }
     if r.at != body.len {
         fail VsBad { why: "trailing bytes" }
     }
-    VsAgentEvent { token, at_ns, state: states[state], end: end == 1u64, owner, cue: cues[cue], asker }
+    VsAgentEvent { token, at_ns, state: states[state], end: end == 1u64, owner, cue: cues[cue], asker, repos }
 }
 
 priv enum VsRequest {

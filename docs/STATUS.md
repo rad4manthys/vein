@@ -32,6 +32,19 @@ repository, 0.1 s with 6,000 changed files; the line being read stays put while 
 states match Git on 30 local repositories. Independent test pass done; its findings are fixed or listed below.
 Printing speed, window opening (235 ms against 249, noise) and memory unchanged against the last build.
 
+2026-12-30: M5 (`docs/M5-REVIEW.md`) built, not committed or installed: in Code `s` stages the file, `u` unstages,
+`c` runs plain `git commit` in the diff's place, and copying from a diff leaves out numbers and signs and
+keeps tabs. Fixed
+after it: a folder that had stopped being a repository could send those writes to the repository around it. A
+test-only driver build that scripts a window is in `target/dev/` (not tracked).
+
+2026-12-30: M6 (`docs/M6-REPOS.md`) built, not committed or installed: hook events tell which repositories each
+pane's agent works in; Code lists all of them with changes in one list, `[`/`]` between them, and looks two
+folders down when it knows of none. Every key acts on the selected file's repository. A `.git` counts only
+when Git would accept it (an empty `~/.git` showed up as a broken repository). Hook on a 100 kB command:
+3.7 ms median against 2.8 before M6, and 6.6 ms when 512 empty `.git` directories are planted along 32 paths.
+Tests `vein` pass; headless only, no real agent session.
+
 Gate: check ok; tests `vein`, `ui.terminal`, `ui.kit`, Linux fallback pass; `blood lint` exits 1
 on upstream warnings only. Upstream `ui` tests (`vendor/PATCHES.md`): 5 fail, 4 of them also on the
 untouched tag; the fifth is a font-alias test (M1).
@@ -54,13 +67,18 @@ Known limits:
 - Server windows: shells inherit the GPU driver's descriptors (as later tabs already do); no
   quick-terminal hotkey; no Hyprland `exec` rules; non-UTF-8 environment entries are dropped.
 
-- Code view: `+`/`-` counts can be lower than `git diff --numstat` (a shorter diff, as `--minimal`); untracked
-  files whose names are not UTF-8 are missing; `core.excludesFile` and `ignore =` for submodules are not read;
-  copying from a diff takes the line numbers along; a repository with a split or sparse index is refused.
+- Code view: `+`/`-` counts can be lower than `git diff --numstat` (a shorter diff, as `--minimal`);
+  `core.excludesFile` and `ignore =` for submodules are not read; a repository with a split or sparse index is
+  refused.
+- Code view, names that are not UTF-8: such a file is listed under a spelling with replacement characters and can
+  be neither read, edited nor staged there. A `.gitignore` inside a folder of such a name is not read.
+- Code view, copying: a selection of blank cells alone (a tab by itself included) copies nothing.
+- Code view over several repositories: one read at a time, so a mount that stops answering stops the reading; a
+  repository below a network or FUSE mount is not found by the search.
 - An editor belongs to its window: closing the tab it was opened from leaves it running in Code.
 - The first window after a monitor is added can take about 106 MB instead of 62 (also before M4; cause unknown).
 
 Not checked for the Code view: a real keyboard (dead keys in the editor), copy and paste in it, several
-windows of one server.
+windows of one server, a real agent working in two repositories.
 
-Next: the owner's use of the Code view; then staging and committing from it.
+Next: independent testing of M5 and M6, then the owner's use of them.

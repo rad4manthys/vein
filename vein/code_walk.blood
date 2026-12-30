@@ -1,0 +1,221 @@
+/// What a status walk cannot put into its list, and would drop without a word: files whose names
+/// are not UTF-8, and folders it could not read.
+namespace vein
+
+/// `pkg/git` stops here without saying so.
+priv const CODE_WALK_DEPTH: u64 = 128u64
+priv const CODE_ODD_MAX: u64 = 20_000u64
+
+/// What one status walk met.
+priv struct CodeSeen {
+    odd: Vec<CodeOddNames>,   // folders that hold names which are not UTF-8
+    unread: u64,       // folders whose files are not in the list
+}
+
+/// The names in `dir` that no `str` spells.
+priv struct CodeOddNames {
+    dir: str,
+    names: Vec<Vec<u8>>,
+}
+
+priv struct CodeSeenDirs {
+    odd: std.Map<str, Vec<Vec<u8>>>,
+    unread: std.Map<str, bool>,
+}
+
+/// Listing for a status of the worktree at `root`: the same entries, and a note of what is left out.
+priv layer CodeListing(seen: std.sync.Shared<std.sync.Mutex<CodeSeenDirs>>, root: str): std.sys.Fs
+    needs { std.sys.Fs }
+{
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let inside: bool = (dir == root || dir.starts_with("${root}/"))
+            && !dir.starts_with("${root}/.git/") && dir != "${root}/.git"
+        let found: std.os.DirListing = try { std.sys.Fs.list_lossless(dir)? } catch {
+            other => {
+                if inside && other.kind is .Denied | .NotPermitted {
+                    seen.with_mutex { s => s.unread.insert(dir.clone(), true) }
+                }
+                fail other
+            }
+        }
+        let std.os.DirListing { entries, invalid } = move found
+        if inside {
+            if !invalid.is_empty() { seen.with_mutex { s => s.odd.insert(dir.clone(), move invalid) } }
+            if code_depth(root, dir) >= CODE_WALK_DEPTH
+                && entries.any(|e: std.sys.DirEntry| -> bool { e.kind is std.sys.FileKind.Dir && e.name != ".git" })
+            {
+                seen.with_mutex { s => s.unread.insert(dir.clone(), true) }
+            }
+        }
+        entries
+    }
+    ..
+}
+
+/// How many folders below `root` the folder `dir` is.
+priv fn code_depth(root: str, dir: str) -> u64 {
+    let n: u64 = 0u64
+    let at: u64 = std.bytes.find_byte(dir, root.len(), dir.len(), '/')
+    while at < dir.len() {
+        n += 1u64
+        at = std.bytes.find_byte(dir, at + 1u64, dir.len(), '/')
+    }
+    n
+}
+
+/// What to say in a repository's section about folders that are not in its list.
+priv fn code_scan_note(unread: u64) -> str {
+    match unread {
+        0u64 => "",
+        1u64 => "1 folder could not be read",
+        n => "${n} folders could not be read",
+    }
+}
+
+/// The bounds of one walk through names that are not UTF-8.
+priv struct CodeOdd {
+    files: Vec<CodeFile> = [],
+    seen: u64 = 0u64,
+    unread: u64 = 0u64,
+}
+
+/// The untracked files Git shows that `pkg/git`'s status leaves out: those with a name no `str`
+/// spells, in the folders of `seen` (with everything in such a folder), and those in the folders
+/// `plain`, which it took for repositories. The user's global excludes are the caller's to apply; a
+/// `.gitignore` inside a folder of such a name is not read.
+priv fn code_odd_files(repo: git.Repo, ix: git.index.Index, seen: [CodeOddNames], plain: [str]) -> CodeOdd
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let out: CodeOdd = CodeOdd {}
+    for at in seen {
+        let dir: str = at.dir.clone()
+        let rel: str = if dir.len() <= repo.root.len() { "" } else { dir[repo.root.len() + 1u64..dir.len()].clone() }
+        // A repository inside this one is listed as such.
+        if !rel.is_empty() && !ix.has_dir_prefix(rel) && git_marks(dir) { continue }
+        let rules: walk.Ignore = walk.Ignore.empty()
+        if code_rules_to(mut rules, repo, rel) { continue }
+        try {
+            let fd: std.os.DirFd = std.os.DirFd.open_dir(dir)?
+            defer fd.close_quiet()
+            for name in at.names {
+                code_odd_entry(mut out, repo.root, fd, std.bytes.of_str(rel).view_of(), name.view_of(), ix, mut rules, 0u64)?
+            }
+        } catch {
+            std.os.Errno { .. } => out.unread += 1u64,
+        }
+    }
+    for rel in plain {
+        let rules: walk.Ignore = walk.Ignore.empty()
+        if code_rules_to(mut rules, repo, rel) { continue }
+        try {
+            let fd: std.os.DirFd = std.os.DirFd.open_dir(std.path.join(repo.root, rel))?
+            defer fd.close_quiet()
+            code_odd_folder(mut out, repo.root, fd, std.bytes.of_str(rel).view_of(), ix, mut rules, 0u64)?
+        } catch {
+            std.os.Errno { .. } => out.unread += 1u64,
+        }
+    }
+    out
+}
+
+/// The ignore rules that hold in the folder `rel`. True when it is ignored itself.
+priv fn code_rules_to(mut rules: walk.Ignore, repo: git.Repo, rel: str) -> bool needs { std.sys.Fs } {
+    code_add_rules(mut rules, std.path.join(repo.common_dir, "info/exclude"), "", walk.Tier.Exclude)
+    code_add_rules(mut rules, std.path.join(repo.root, ".gitignore"), "", walk.Tier.Gitignore)
+    let ignored: bool = false
+    let upto: str = ""
+    if !rel.is_empty() {
+        for part in rel.split("/") {
+            upto = if upto.is_empty() { part.clone() } else { "${upto}/${part}" }
+            ignored = ignored || rules.ignored(upto, walk.EntryKind.Dir)
+            code_add_rules(mut rules, "${repo.root}/${upto}/.gitignore", upto, walk.Tier.Gitignore)
+        }
+    }
+    ignored
+}
+
+priv fn code_add_rules(mut rules: walk.Ignore, path: str, base: str, tier: walk.Tier) needs { std.sys.Fs } {
+    try {
+        let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CODE_EXCLUDES_MAX)?
+        rules.add_bytes_tiered(base, walk.BaseKind.UnderRoot, raw.view_of(), tier)
+    } catch {
+        // None there, or none that can be read: the file is listed.
+        std.sys.IoError { .. } => return,
+    }
+}
+
+/// Takes `name` in the folder `fd`, at `rel`: a file or link is added, a folder's entries are taken.
+priv fn code_odd_entry(
+    mut out: CodeOdd, root: str, fd: std.os.DirFd, rel: [u8], name: [u8], ix: git.index.Index,
+    mut rules: walk.Ignore, depth: u64,
+) needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    if out.seen >= CODE_ODD_MAX {
+        out.unread += 1u64
+        return
+    }
+    out.seen += 1u64
+    let full: Vec<u8> = std.Vec.new<u8>()
+    for b in rel { full.push(b) }
+    if !full.is_empty() { full.push('/') }
+    for b in name { full.push(b) }
+    // Tracked: status looks after it.
+    if ix.find(full.view_of()) is .Some(_) { return }
+    let st: std.sys.CStat = fd.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+    let kind: u16 = std.sys.stat_mode(st) & 0xF000u16
+    if kind == 0x8000u16 || kind == 0xA000u16 {
+        if !rules.ignored_bytes(full.view_of(), walk.EntryKind.File) { code_odd_add(mut out, full.view_of()) }
+    } else if kind == 0x4000u16 && !rules.ignored_bytes(full.view_of(), walk.EntryKind.Dir) {
+        // Sockets and pipes Git passes over, as here.
+        try {
+            let folder: std.os.DirFd = fd.open_dir_at_nofollow_bytes(name)?
+            defer folder.close_quiet()
+            let path: str = std.text.from_utf8_lossy(full.view_of())
+            let repo_here: bool = if std.bytes.eq(std.bytes.of_str(path).view_of(), full.view_of()) {
+                git_marks("${root}/${path}")
+            } else {
+                folder.access_bytes(std.bytes.of_str(".git/HEAD").view_of(), 0i32)
+            }
+            if repo_here {
+                full.push('/')
+                code_odd_add(mut out, full.view_of())
+            } else if depth >= CODE_WALK_DEPTH {
+                out.unread += 1u64
+            } else {
+                code_odd_folder(mut out, root, folder, full.view_of(), ix, mut rules, depth + 1u64)?
+            }
+        } catch {
+            std.os.Errno { .. } => out.unread += 1u64,
+        }
+    }
+}
+
+priv fn code_odd_folder(
+    mut out: CodeOdd, root: str, fd: std.os.DirFd, rel: [u8], ix: git.index.Index, mut rules: walk.Ignore,
+    depth: u64,
+) needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    // The folder's own rules, for as long as it is being read.
+    let mark: (u64, u64) = rules.mark()
+    defer rules.rewind(mark)
+    let base: str = std.text.from_utf8_lossy(rel)
+    if std.bytes.eq(std.bytes.of_str(base).view_of(), rel) {
+        code_add_rules(mut rules, "${root}/${base}/.gitignore", base, walk.Tier.Gitignore)
+    }
+    let cursor: std.os.DirCursor = std.os.DirCursor.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let .Some(entry) = cursor.next(fd, mut buf, 32_768u64)? else { break }
+        let name: Vec<u8> = std.Vec.new<u8>()
+        for b in buf.view_range(entry.name_off, entry.name_off + entry.name_len) { name.push(b) }
+        if std.bytes.eq(name.view_of(), std.bytes.of_str(".git").view_of()) { continue }
+        code_odd_entry(mut out, root, fd, rel, name.view_of(), ix, mut rules, depth)?
+    }
+}
+
+priv fn code_odd_add(mut out: CodeOdd, raw: [u8]) {
+    let path: str = std.text.from_utf8_lossy(raw)
+    out.files.push(CodeFile {
+        path: path.clone(), label: code_safe_label(path), kind: .Untracked, staged: false,
+        unstaged: true, added: 0u32, removed: 0u32, counted: false,
+        odd: !std.bytes.eq(std.bytes.of_str(path).view_of(), raw),
+    })
+}

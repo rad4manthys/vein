@@ -6691,27 +6691,48 @@ priv fn bt_code_lost(mut app: BtApp, now_ns: u64) needs { std.Log } {
     }
 }
 
-/// The next read of a repository that a window showing Code wants; one runs at a time.
-priv fn bt_code_job(mut app: BtApp, now_ns: u64) -> Option<CodeJob> needs { std.sys.Env } {
+/// Brings each window that shows Code up to date with its focused pane: the directory, and the
+/// repositories its agent has worked in.
+priv fn bt_code_follow(mut app: BtApp) needs { std.sys.Env } {
     for i in 0u64..app.wins.len() {
-        if app.wins[i].model.code_open && app.wins[i].model.code.len() > 0u64 {
+        // A key already pressed is carried out although the window has gone back to its terminals.
+        if app.wins[i].model.code.len() == 0u64
+            || !(app.wins[i].model.code_open || app.wins[i].model.code[0u64].acts.len() > 0u64)
+        {
+            continue
+        }
+        let win_id: u64 = app.wins[i].model.win_id
+        // The repository shown does not change under a running editor.
+        let held: bool = code_editor_pane(app.wins[i].model) is .Some(_)
+        let cwd: str = if held { app.wins[i].model.code[0u64].cwd.clone() } else { bt_focused_cwd(app, win_id) }
+        // A pane that reported none started where vein did; the view says which that is.
+        if cwd.is_empty() {
+            cwd = std.sys.Env.var("PWD") ?? "."
+        }
+        let of: Option<PaneId> = if held { app.wins[i].model.code[0u64].of } else { ly_active_pane(app.wins[i].model.ws) }
+        let known: Vec<AgentRepo> = []
+        if of is .Some(pane) && bt_find_pane_idx(app.wins[i].model.panes.view_of(), pane) is .Some(pi) {
+            known = agent_repos(app.wins[i].model.panes[pi].agent)
+        }
+        let rows: u64 = code_layout_of(app.wins[i].model).list_rows
+        if code_follow(mut app.wins[i].model.code[0u64], of, cwd, known.view_of(), rows) {
+            app.wins[i].model.dirty = true
+        }
+    }
+}
+
+/// The next read of a repository that a window showing Code wants, or the `s`, `u` or `c` pressed
+/// there; one runs at a time.
+priv fn bt_code_job(mut app: BtApp, now_ns: u64) -> Option<CodeJob> needs { std.sys.Env } {
+    bt_code_follow(mut app)
+    for i in 0u64..app.wins.len() {
+        if app.wins[i].model.code.len() > 0u64
+            && (app.wins[i].model.code_open || app.wins[i].model.code[0u64].acts.len() > 0u64)
+        {
             let win_id: u64 = app.wins[i].model.win_id
-            // The repository shown does not change under a running editor.
-            let cwd: str = if code_editor_pane(app.wins[i].model) is .Some(_) {
-                app.wins[i].model.code[0u64].cwd.clone()
-            } else {
-                bt_focused_cwd(app, win_id)
-            }
-            // A pane that reported none started where vein did; the view says which that is.
-            if cwd.is_empty() {
-                cwd = std.sys.Env.var("PWD") ?? "."
-            }
+            let cwd: str = app.wins[i].model.code[0u64].cwd.clone()
             let focused: bool = app.wins[i].model.is_focused
-            let seq: u64 = app.wins[i].model.code[0u64].seq
             let job: Option<CodeJob> = code_next_job(mut app.wins[i].model.code[0u64], win_id, cwd, focused, now_ns)
-            if app.wins[i].model.code[0u64].seq != seq {
-                app.wins[i].model.dirty = true
-            }
             if move job is .Some(found) {
                 let next: CodeJob = move found
                 if next.edit {
@@ -6719,6 +6740,9 @@ priv fn bt_code_job(mut app: BtApp, now_ns: u64) -> Option<CodeJob> needs { std.
                     next.visual = code_env_get(env.view_of(), "VISUAL")
                     next.editor = code_env_get(env.view_of(), "EDITOR")
                     next.search = code_env_get(env.view_of(), "PATH")
+                }
+                if next.act is .Some(_) {
+                    next.env = bt_client_env(app, app.wins[i].group)
                 }
                 return .Some(move next)
             }
@@ -6734,17 +6758,28 @@ priv fn bt_code_reply(mut app: BtApp, move reply: CodeReply, mux: view BtMux, no
     if app.wins[wi].model.code.len() == 0u64 {
         return
     }
+    // Said even when what the job read is of no more use.
+    if !reply.acted.is_empty() {
+        bt_set_toast(mut app, reply.win_id, reply.acted, now_ns)
+    }
     if reply.edit is .Some(_) {
-        let CodeReply { seq, win_id, path, kind, edit, .. } = move reply
+        let CodeReply { seq, win_id, path, kind, edit, commit, dir, .. } = move reply
+        if commit {
+            app.wins[wi].model.code[0u64].committing = false
+        }
         if seq != app.wins[wi].model.code[0u64].seq {
             return
         }
         app.wins[wi].model.code[0u64].busy = false
         // The selection may have moved while the file was checked.
         let c: u64 = app.wins[wi].model.code[0u64].selected
-        if c >= app.wins[wi].model.code[0u64].files.len() || app.wins[wi].model.code[0u64].files[c].path != path
-            || !(app.wins[wi].model.code[0u64].files[c].kind == kind)
+        if !commit && (c >= app.wins[wi].model.code[0u64].files.len() || app.wins[wi].model.code[0u64].files[c].path != path
+            || !(app.wins[wi].model.code[0u64].files[c].kind == kind) || app.wins[wi].model.code[0u64].at_dir != dir)
         {
+            return
+        }
+        if commit && code_editor_pane(app.wins[wi].model) is .Some(_) {
+            bt_set_toast(mut app, win_id, CODE_CLOSE_EDITOR_TOAST, now_ns)
             return
         }
         if move edit is .Some(found) {
@@ -7009,28 +7044,21 @@ priv fn bt_run_headless_demo(
         }
         .Code | .CodeEdit | .CodeEmpty | .CodeNoRepo => {
             bt_exec_action(mut app, win_id, BtAction.ToggleCodeView, mux, now0)
-            // The first read, done here rather than on a task.
-            if bt_code_job(mut app, now0) is .Some(job) {
-                let reply: CodeReply = match parsed.headless_mode {
-                    .CodeEmpty => CodeReply {
-                        seq: job.seq,
-                        win_id,
-                        scan: .Some(.Ok(CodeSnapshot { root: "", branch: "main", files: [], more: 0u64, took_ns: 0u64 })),
-                        path: "",
-                        kind: CodeKind.Modified,
-                        diff: .None,
-                        took_ns: 0u64,
-                    },
-                    .CodeNoRepo => CodeReply {
-                        seq: job.seq,
-                        win_id,
-                        scan: .Some(.Err(CodeError.NoRepository)),
-                        path: "",
-                        kind: CodeKind.Modified,
-                        diff: .None,
-                        took_ns: 0u64,
-                    },
-                    _ => code_run_job(move job),
+            // The reads, done here rather than on a task.
+            for n in 0u64..40u64 {
+                let .Some(job) = bt_code_job(mut app, now0) else { break }
+                let demo: Option<Result<CodeSnapshot, CodeError>> = match parsed.headless_mode {
+                    .CodeEmpty if n == 0u64 => .Some(.Ok(CodeSnapshot { root: "", branch: "main", files: [], more: 0u64, took_ns: 0u64 })),
+                    .CodeNoRepo if n == 0u64 => .Some(.Err(CodeError.NoRepository)),
+                    _ => .None,
+                }
+                let reply: CodeReply = if demo is .None {
+                    code_run_job(move job)
+                } else {
+                    CodeReply {
+                        seq: job.seq, win_id, scan: move demo, path: "", kind: CodeKind.Modified, diff: .None,
+                        took_ns: 0u64, dir: job.cwd.clone(),
+                    }
                 }
                 bt_code_reply(mut app, move reply, mux, now0)
             }
@@ -7215,6 +7243,8 @@ priv fn bt_run_app_inner(
             continue
         }
         bt_sync_all_win_titlebars(mut app)
+        // So that the wait below knows what an agent has just touched.
+        bt_code_follow(mut app)
         let wait_ms: u64 = bt_compute_wait_ms(app, std.sys.Clock.now(), code_jobs.len() > 0u64)
         if lat.left > 0u64 && lat.key_ns == 0u64 {
             wait_ms = dm_clamp_deadline_ms(wait_ms, std.sys.Clock.now(), .Some(lat.next_ns))
@@ -7561,7 +7591,7 @@ priv fn dm_run(parsed: DmArgs) -> u8
 /// Executable entry point (`blood build --dev vein.main -o /tmp/vein`).
 pub fn main() -> u8 {
     // A hook runs this many times a turn: before any pool, window, GPU or config.
-    let hook: bool = provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.os.Libc } {
+    let hook: bool = provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.Clock.Live, std.sys.Poll.Live, std.os.Libc } {
         let words: Vec<str> = std.os.args()
         let is_hook: bool = words.len() > 0u64 && words[0u64] == "--agent-event"
         if is_hook {

@@ -1,0 +1,165 @@
+/// The repositories up to two folders below a directory, for a Code view that knows of none with
+/// changes. Reading only, and bounded: it runs on the reading task, never follows a link, skips
+/// hidden folders, and does not enter a filesystem that may not answer.
+namespace vein
+
+/// Directory entries looked at, and time spent, before it gives up.
+priv const CODE_SEARCH_ENTRIES: u64 = 4_000u64
+priv const CODE_SEARCH_NS: u64 = 250_000_000u64
+/// The repositories kept, the most recently used.
+priv const CODE_SEARCH_KEPT: u64 = 16u64
+/// Filesystems that answer at once. Anything else (network, FUSE, automount) is left alone.
+priv const CODE_LOCAL_FS: [str; 12] = [
+    "btrfs", "ext2", "ext3", "ext4", "xfs", "f2fs", "zfs", "bcachefs", "tmpfs", "ramfs", "overlay",
+    "ntfs3",
+]
+
+/// A mount point and whether its filesystem is local.
+priv struct CodeMount {
+    at: str,
+    local: bool,
+}
+
+/// The mount points of a `/proc/self/mountinfo` text.
+priv fn code_mounts(mountinfo: str) -> Vec<CodeMount> {
+    let out: Vec<CodeMount> = []
+    for line in mountinfo.split("\n") {
+        // id parent dev root point options tag... - type source options
+        let at: str = ""
+        let kind: str = ""
+        let n: u64 = 0u64
+        let dash: u64 = 0u64
+        for word in line.split(" ") {
+            if n == 4u64 { at = word.replace(r"\040", " ").replace(r"\011", "\t").replace(r"\012", "\n").replace(r"\134", r"\") }
+            if dash != 0u64 && n == dash + 1u64 { kind = word.clone() }
+            if dash == 0u64 && n > 5u64 && word == "-" { dash = n }
+            n += 1u64
+        }
+        if at.is_empty() || kind.is_empty() { continue }
+        out.push(CodeMount { at, local: CODE_LOCAL_FS.any(|k: str| -> bool { k == kind }) })
+    }
+    out
+}
+
+/// Whether `path` is on a filesystem that may not answer: the last mount at the longest mount point
+/// that holds it.
+priv fn code_far(mounts: [CodeMount], path: str) -> bool {
+    let best: u64 = 0u64
+    let far: bool = false
+    for i in 0u64..mounts.len {
+        let at: str = mounts[i].at
+        let holds: bool = at == "/" || path == at || (path.starts_with(at) && path.byte(at.len()) == '/')
+        if holds && at.len() >= best {
+            best = at.len()
+            far = !mounts[i].local
+        }
+    }
+    far
+}
+
+/// The folders in `dir` that may be entered, by name, and how many entries were looked at.
+priv fn code_subfolders(
+    dir: str, mounts: [CodeMount], limit: u64, until_ns: u64,
+) -> (Vec<str>, u64) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let out: Vec<str> = []
+    let seen: u64 = 0u64
+    try {
+        let fd: std.os.DirFd = std.os.DirFd.open_dir(dir)?
+        defer fd.close_quiet()
+        let cursor: std.os.DirCursor = std.os.DirCursor.new()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        while seen < limit && std.sys.Clock.now() < until_ns {
+            let .Some(entry) = cursor.next(fd, mut buf, 32_768u64)? else { break }
+            seen += 1u64
+            // Folders, and entries whose kind the filesystem does not say.
+            if entry.dtype != 4u8 && entry.dtype != 0u8 { continue }
+            let name: str = try {
+                std.text.from_utf8_slice(buf.view_range(entry.name_off, entry.name_off + entry.name_len))?
+            } catch {
+                std.Malformed { .. } => continue,
+            }
+            if name.starts_with(".") { continue }
+            let path: str = std.path.join(dir, name)
+            if code_far(mounts, path) { continue }
+            if entry.dtype == 0u8 && !code_is_folder(path) { continue }
+            out.push(path)
+        }
+    } catch {
+        // A folder that cannot be listed adds nothing more.
+        std.os.Errno { .. } => return (out, seen),
+    }
+    out.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    (out, seen)
+}
+
+priv fn code_is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `.Some(when it was last used)` when `dir` is the top of a worktree.
+priv fn code_used_ns(dir: str, mounts: [CodeMount]) -> Option<i64> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let marker: str = std.path.join(dir, ".git")
+        // Where it leads is asked about only when that is here too.
+        let led: Option<str> = match std.sys.Fs.lstat(marker)?.kind {
+            .Symlink => .Some(git_from(dir, std.sys.Fs.read_link(marker)?)),
+            .File => git_pointer(dir),
+            _ => .None,
+        }
+        if led is .Some(to) && code_far(mounts, std.path.normalize(to)) { return .None }
+        if !git_marks(dir) { return .None }
+        // A worktree or submodule has a file there, so no index to go by.
+        let index: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(std.path.join(dir, ".git/index"))?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        .Some(match index {
+            .Some(st) => st.modified.ns,
+            .None => std.sys.Fs.lstat(std.path.join(dir, ".git"))?.modified.ns,
+        })
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The worktrees one and two folders below `dir`, the most recently used first.
+priv fn code_search_below(dir: str) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock }
+{
+    let text: str = try {
+        std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/mountinfo")?.view_of())
+    } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let mounts: Vec<CodeMount> = code_mounts(text)
+    // Without the mount table there is no telling what would answer.
+    if mounts.is_empty() || !dir.starts_with("/") || code_far(mounts.view_of(), dir) { return [] }
+    let until_ns: u64 = std.sys.Clock.now() + CODE_SEARCH_NS
+    let found: Vec<(i64, str)> = []
+    let (first, seen) = code_subfolders(dir, mounts.view_of(), CODE_SEARCH_ENTRIES, until_ns)
+    let left: u64 = CODE_SEARCH_ENTRIES.saturating_sub(seen)
+    // All of the first level before any of the second, so a large folder cannot use up the search.
+    for path in first {
+        if code_used_ns(path, mounts.view_of()) is .Some(used) { found.push((used, path.clone())) }
+    }
+    for path in first {
+        let (second, looked) = code_subfolders(path, mounts.view_of(), left, until_ns)
+        left = left.saturating_sub(looked)
+        for below in second {
+            if std.sys.Clock.now() >= until_ns { break }
+            if code_used_ns(below, mounts.view_of()) is .Some(used) { found.push((used, below.clone())) }
+        }
+    }
+    found.sort_by(|a: (i64, str), b: (i64, str)| -> std.Ordering {
+        if a.0 != b.0 { return if a.0 > b.0 { .Less } else { .Greater } }
+        a.1.cmp(b.1)
+    })
+    let out: Vec<str> = []
+    for i in 0u64..std.num.min(found.len(), CODE_SEARCH_KEPT) {
+        out.push(found[i].1.clone())
+    }
+    out
+}

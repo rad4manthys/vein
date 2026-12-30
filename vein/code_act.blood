@@ -1,0 +1,342 @@
+/// `s`, `u` and `c` in the Code view: the only places Vein writes to a repository, always by
+/// running `git` (docs/M5-REVIEW.md). Staging runs on the reading task; a commit runs in the pane
+/// the editor uses.
+namespace vein
+
+/// A child of `git add` still running after this is killed; it is there for a filter that hangs.
+priv const CODE_GIT_TIMEOUT_NS: u64 = 120_000_000_000u64
+priv const CODE_ACTS_MAX: u64 = 32u64
+priv const CODE_GONE: str = "the repository shown is no longer there"
+
+/// Variables that would point `git` at another repository or index than the one shown, or change
+/// what a path means. Set when Vein was started from inside a hook or a script.
+priv const CODE_GIT_UNSET: [str; 10] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
+    "GIT_NAMESPACE", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+]
+
+/// The shell of the commit pane (`$1`: git, `$2`: the folder above the repository). Git runs the
+/// editor through `VEIN_WRAP`, which notes a message left empty, so that only a commit that failed
+/// waits for a key.
+///
+/// The ceiling stops Git walking up into a repository around this one if this one's `.git` breaks
+/// before it starts. Hooks and the editor inherit it, which only keeps a search begun below that
+/// folder from going above it. `GIT_DIR` would pin the repository too, but a hook that runs git in
+/// another folder would then write here, and Git would skip its check of who owns the repository.
+priv const CODE_COMMIT_SH: str = r##"git=$1
+GIT_CEILING_DIRECTORIES=$2
+export GIT_CEILING_DIRECTORIES
+cancel=$(mktemp) || cancel=
+trap 'rm -f "$cancel"' EXIT
+trap 'exit 129' HUP INT TERM
+GPG_TTY=$(tty) && export GPG_TTY
+editor=$("$git" var GIT_EDITOR 2>/dev/null)
+if [ -n "$editor" ] && [ "$editor" != : ] && [ -n "$cancel" ]; then
+    VEIN_EDITOR=$editor VEIN_CANCEL=$cancel VEIN_GIT=$git
+    VEIN_WRAP='eval "$VEIN_EDITOR \"\$@\"" || exit
+sed "/-\{10,\} >8 -\{10,\}/,\$d" "$1" | "$VEIN_GIT" stripspace --strip-comments | grep -q . || echo empty > "$VEIN_CANCEL"'
+    GIT_EDITOR='sh -c "$VEIN_WRAP" vein-commit'
+    export VEIN_EDITOR VEIN_CANCEL VEIN_GIT VEIN_WRAP GIT_EDITOR
+fi
+"$git" -c core.fsmonitor=false commit
+status=$?
+[ "$status" -eq 0 ] && exit 0
+[ -s "$cancel" ] && exit 0
+# What was typed while it ran does not count. The message comes after that is thrown away: a key
+# pressed once it is up does count.
+stty -icanon -echo min 0 time 0
+dd bs=4096 count=1 >/dev/null 2>&1
+stty min 1
+printf '\n\033[7m Commit failed. Press any key to return to the diff. \033[0m'
+dd bs=1 count=1 >/dev/null 2>&1
+exit "$status"
+"##
+
+@derive(Copy, Eq, Show)
+priv enum CodeOp { Stage, Unstage, Commit }
+
+/// One key, with the file that was selected when it was pressed (no file for a commit).
+priv struct CodeAct {
+    op: CodeOp,
+    root: str,
+    path: str = "",
+    kind: CodeKind = CodeKind.Modified,
+    /// The entry it was pressed in has since come to stand for another repository.
+    gone: bool = false,
+}
+
+/// Why `op` is not done on a file in this state, or nothing.
+priv fn code_refusal(op: CodeOp, kind: CodeKind, staged: bool, unstaged: bool) -> Option<str> {
+    if op is .Commit {
+        .None
+    } else if kind is .Conflict {
+        .Some(if op is .Stage {
+            "Resolve the conflict first: staging would mark it resolved"
+        } else {
+            "Resolve the conflict first"
+        })
+    } else if op is .Unstage && !staged {
+        // Also keeps `u` on an untracked file from undoing a staged deletion of the same path.
+        .Some("Nothing staged for this file")
+    } else if op is .Stage && kind is .Deleted && staged && !unstaged {
+        // Neither the index nor the folder has the path: `git add` would fail.
+        .Some("Already staged")
+    } else {
+        .None
+    }
+}
+
+/// The folder Git is told not to search: the one above `root`.
+priv fn code_ceiling(root: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), root) ?? root.clone()
+}
+
+priv fn code_in_repo(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } fails { git.Error, std.sys.IoError } {
+    try {
+        let _ = code_discover(dir)?
+        true
+    } catch {
+        git.Error.NotARepo => false,
+        _ => ?,
+    }
+}
+
+/// The repository whose root is exactly `root`. Git walks up from a folder that stopped being one,
+/// and would write to the repository around it.
+priv fn code_repo_at(root: str) -> Result<git.Repo, str> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let repo: git.Repo = code_discover(root)?
+        let above: str = code_ceiling(root)
+        if repo.root != root || repo.bare {
+            .Err(CODE_GONE)
+        } else if above.contains(":") && code_in_repo(above)? {
+            // `GIT_CEILING_DIRECTORIES` is a list split at `:`, with no escape.
+            .Err("a ':' in its path keeps Git from being held to this repository")
+        } else {
+            .Ok(move repo)
+        }
+    } catch {
+        git.Error.NotARepo => .Err(CODE_GONE),
+        std.sys.IoError { .. } => .Err(CODE_GONE),
+        other => .Err(code_git_words(other)),
+    }
+}
+
+/// The client's environment for `git add` and `git restore` in `root`.
+priv fn code_git_env(env: [(str, str)], root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in env {
+        let name: str = pair.0
+        if name == "PATH" || name == "GIT_CEILING_DIRECTORIES" || name.is_empty() { continue }
+        if CODE_GIT_UNSET.any(|n: str| -> bool { n == name }) { continue }
+        out.push("${name}=${pair.1}")
+    }
+    out.push("PATH=${code_abs_path(code_env_get(env, "PATH"))}")
+    out.push("GIT_CEILING_DIRECTORIES=${code_ceiling(root)}")
+    out.push("GIT_LITERAL_PATHSPECS=1")
+    out.push("GIT_TERMINAL_PROMPT=0")
+    out
+}
+
+/// The arguments for one `s` or `u`; the path is always one argument after `--`. `unborn`: there is
+/// no commit yet. `replaced`: the file is gone and a directory has its name, which `git add` would
+/// take in whole.
+priv fn code_git_args(op: CodeOp, path: str, unborn: bool, replaced: bool) -> Vec<str> {
+    let words: Vec<str> = if op is .Stage && !replaced {
+        ["add", "-A"]
+    } else if op is .Stage {
+        ["rm", "--cached", "-f", "-q"]
+    } else if unborn {
+        // `-f` for a partly staged file; with `--cached` the file on disk stays.
+        ["rm", "--cached", "-f", "-q"]
+    } else {
+        ["restore", "--staged"]
+    }
+    let args: Vec<str> = ["-c", "core.fsmonitor=false"]
+    for word in words {
+        args.push(word.clone())
+    }
+    args.push("--")
+    args.push(path.clone())
+    args
+}
+
+/// What to show of a failed `git`: its first `fatal:` or `error:` line, else its first line.
+priv fn code_git_why(root: str, stderr: str, stdout: str) -> str {
+    let first: str = ""
+    for line in "${stderr}\n${stdout}".split("\n") {
+        let text: str = line.trim().clone()
+        for prefix in ["fatal: ", "error: "] {
+            if text.starts_with(prefix) {
+                let said: str = text[prefix.len()..text.len()].clone()
+                return code_safe_label(said.replace("${root}/", ""))
+            }
+        }
+        if first.is_empty() { first = move text }
+    }
+    if first.is_empty() { "git failed" } else { code_safe_label(first.replace("${root}/", "")) }
+}
+
+priv fn code_run_git(program: str, root: str, move args: Vec<str>, env: [(str, str)]) -> Result<(), str>
+    needs { std.sys.Process }
+{
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = move args
+    cmd.cwd = root.clone()
+    cmd.env = .Some(code_git_env(env, root))
+    cmd.timeout_ns = CODE_GIT_TIMEOUT_NS
+    let late: str = "git took too long and was stopped; it may have left a lock file"
+    try {
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        let out: std.sys.Output = child.close()?
+        if out.timed_out { return .Err(late) }
+        if out.status is .Code(code) && code == 0u8 { return .Ok(()) }
+        .Err(code_git_why(root, out.stderr, out.stdout))
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => .Err(late),
+        std.sys.IoError { kind, path } => .Err("could not run git: ${std.text.show(std.sys.IoError { kind, path })}"),
+    }
+}
+
+/// What the repository says about `path` just before writing: the arguments, or why not.
+priv fn code_act_args(act: CodeAct) -> Result<Vec<str>, str>
+    needs { std.sys.Fs, std.os.Libc } fails { git.Error, std.sys.IoError }
+{
+    let repo: git.Repo = match code_repo_at(act.root) {
+        .Ok(repo) => move repo,
+        .Err(why) => return .Err(move why),
+    }
+    let ix: git.index.Index = code_index(repo)?
+    let name: Vec<u8> = std.bytes.of_str(act.path)
+    let gitlink: bool = false
+    for i in 0u64..ix.len() {
+        let .Some(entry) = ix.entry(i) else { continue }
+        if !std.bytes.eq(name.view_of(), entry.path(ix)) { continue }
+        // It may have become a conflict since the key was pressed.
+        if !entry.stage0() { return .Err("it has a conflict to resolve first") }
+        gitlink = (entry.mode & 0xF000u32) == CODE_MODE_SUBMODULE
+    }
+    let full: str = std.path.join(act.root, act.path)
+    let there: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(full)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if act.path.contains("\u{fffd}") && ix.find(act.path) is .None && (code_odd_name(ix, act.path) || there is .None) {
+        return .Err("its name is not valid UTF-8")
+    }
+    let dir: bool = match there {
+        .Some(st) => st.kind is std.sys.FileKind.Dir,
+        .None => false,
+    }
+    let unborn: bool = git.refs.resolve_head(repo)? is .None
+    .Ok(code_git_args(act.op, act.path, unborn, dir && act.kind is .Deleted && !gitlink))
+}
+
+priv fn code_try_act(act: CodeAct, env: [(str, str)]) -> Result<(), str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process }
+{
+    if act.gone { return .Err(CODE_GONE) }
+    if !act.root.starts_with("/") { return .Err("the repository has no absolute path") }
+    let .Some(program) = code_find_program(code_abs_path(code_env_get(env, "PATH")), "git") else {
+        return .Err("git was not found in PATH")
+    }
+    let args: Result<Vec<str>, str> = try { code_act_args(act)? } catch {
+        std.sys.IoError { .. } => .Err("could not read the repository"),
+        other => .Err(code_git_words(other)),
+    }
+    match move args {
+        .Ok(args) => code_run_git(program, act.root, move args, env),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// `s` or `u`, on the reading task. Returns the message to show when it failed.
+priv fn code_run_act(act: CodeAct, env: [(str, str)]) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    match code_try_act(act, env) {
+        .Ok(_) => "",
+        .Err(why) => "Could not ${if act.op is .Stage { "stage" } else { "unstage" }}: ${why}",
+    }
+}
+
+/// Whether a merge waits to be committed.
+priv fn code_merging(root: str) -> bool needs { std.sys.Fs, std.os.Libc } fails { git.Error, std.sys.IoError } {
+    let repo: git.Repo = code_discover(root)?
+    std.sys.Fs.exists(std.path.join(repo.git_dir, "MERGE_HEAD"))?
+}
+
+/// Checks, on a fresh read, that there is something to commit, and works out the pane's command.
+priv fn code_commit_start(root: str, env: [(str, str)]) -> Result<CodeEditStart, str>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
+{
+    // The scan below walks up too.
+    if code_repo_at(root) is .Err(why) {
+        return .Err("Could not commit: ${why}")
+    }
+    let snap: CodeSnapshot = match code_scan(root) {
+        .Ok(snap) => move snap,
+        .Err(_) => return .Err("Could not commit: could not read the repository"),
+    }
+    if snap.root != root {
+        return .Err("Could not commit: ${CODE_GONE}")
+    }
+    if snap.files.any(|f: CodeFile| -> bool { f.kind is .Conflict }) {
+        return .Err("Resolve the conflicts first")
+    }
+    // A merge can be committed with nothing to show, and a cut list may hide what is staged.
+    let merging: Option<bool> = try code_merging(snap.root)
+    if !snap.files.any(|f: CodeFile| -> bool { f.staged }) && snap.more == 0u64 && !(merging ?? false) {
+        return .Err("Nothing staged to commit")
+    }
+    let .Some(program) = code_find_program(code_abs_path(code_env_get(env, "PATH")), "git") else {
+        return .Err("Could not commit: git was not found in PATH")
+    }
+    .Ok(CodeEditStart {
+        argv: ["-c", CODE_COMMIT_SH, "vein-commit", program, code_ceiling(root)],
+        name: "git",
+        root: snap.root.clone(),
+        path: "",
+        kind: CodeKind.Modified,
+        label: "git commit",
+        commit: true,
+    })
+}
+
+/// A key pressed in Code: queued with the file selected now, or refused. Returns the refusal.
+/// It is of the selected file's repository; with no file, `c` is of the pane's own.
+priv fn code_ask_act(mut c: CodeView, op: CodeOp) -> Option<str> {
+    if c.committing || (c.editor is .Some(run) && run.commit) {
+        return .Some("Finish the commit first")
+    }
+    if c.editor is .Some(_) || c.ask is .Some(_) {
+        return .Some(CODE_CLOSE_EDITOR_TOAST)
+    }
+    if c.selected == CODE_NO_FILE && !c.files.is_empty() { return .Some("Choose a file first (j or k)") }
+    let .Some(r) = code_watched(c) else { return .None }
+    if !(c.repos[r].phase is .Ready) {
+        return .None
+    }
+    if op is .Commit {
+        // With no file at all `c` is of the pane's own, unless the selection was left in another.
+        if c.selected == CODE_NO_FILE && !(c.left is .Some(w) && w.root == c.repos[r].root) {
+            return .Some("Nothing is selected")
+        }
+        c.committing = true
+        c.acts.push(CodeAct { op, root: c.repos[r].root.clone() })
+        return .None
+    }
+    if c.selected >= c.files.len() || c.acts.len() >= CODE_ACTS_MAX {
+        return .None
+    }
+    let f: u64 = c.selected
+    // The path is a spelling: another file may really be called that.
+    if c.files[f].odd {
+        return .Some("Could not ${if op is .Stage { "stage" } else { "unstage" }}: its name is not valid UTF-8")
+    }
+    if code_refusal(op, c.files[f].kind, c.files[f].staged, c.files[f].unstaged) is .Some(why) {
+        return .Some(why)
+    }
+    c.acts.push(CodeAct { op, root: c.repos[r].root.clone(), path: c.files[f].path.clone(), kind: c.files[f].kind })
+    .None
+}

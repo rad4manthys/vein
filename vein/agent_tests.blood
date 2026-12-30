@@ -93,7 +93,7 @@ test "vein agent: ownership, ordering, seen and command end" {
     }
 }
 
-/// The four fields the scan keeps from `json`, fed in pieces of `step` bytes.
+/// The four fields besides paths that the scan keeps from `json`, fed in pieces of `step` bytes.
 priv fn at_scan(json: str, step: u64) -> str {
     let s: AgentScan = agent_scan_new()
     let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(json))
@@ -106,7 +106,7 @@ priv fn at_scan(json: str, step: u64) -> str {
     "${s.session}|${s.tool}|${s.notification}|${s.busy}"
 }
 
-test "vein agent: hook input is scanned for four fields and nothing else" {
+test "vein agent: what hook input says of the session" {
     let cases: Vec<(str, str, str)> = [
         ("plain", r#"{"session_id":"s1","tool_name":"Bash","notification_type":"permission_prompt"}"#, "s1|Bash|permission_prompt|false"),
         ("nested decoys", r#"{"tool_input":{"session_id":"no","x":["tool_name","no"]},"session_id":"s2"}"#, "s2|||false"),
@@ -192,16 +192,22 @@ test "vein agent: malformed and oversized events are refused, a good one crosses
             let chunk: buf<u8> = std.buf.filled<u8>(4096u64, 0u8)
             let out: Vec<VsEvent> = Vec.new<VsEvent>()
             let big: std.bytes.Bytes = std.bytes.Bytes.new()
-            big.push_u32_le(513u32)
-            assert VS_MAX_AGENT == 512u64
+            big.push_u32_le(16_385u32)
+            assert VS_MAX_AGENT == 512u64 && VS_MAX_AGENT_REPOS == 16_384u64
             // The hook command sends and leaves before the server looks.
-            for frame in [big, vs_encode_agent(at_event("claude:s", "tok"))] {
+            let with_roots: VsAgentEvent = at_event("claude:s", "tok")
+            with_roots.repos = [AgentRoot { root: "/${std.text.repeat("r", 4000u64)}", worked: true }]
+            for frame in [big, vs_encode_agent(at_event("claude:s", "tok")), vs_encode_agent(with_roots)] {
                 let .Some(fd) = vs_connect_path(server.path) else { std.test.fail_msg("connect"); return }
                 assert vs_send(fd, frame.view_of()) is .Ok(_)
                 vs_close_fd(fd)
                 vs_server_step(mut server, mut poller, std.sys.Clock.now(), mut std.buf.slice_mut<u8>(mut chunk, 0u64, 4096u64), mut out)
             }
-            assert out.len() == 1u64 && server.conns.len() == 0u64
+            assert out.len() == 2u64 && server.conns.len() == 0u64
+            match out[1u64] {
+                .Agent(ev) => assert ev.repos.len() == 1u64 && ev.repos[0u64].root.len() == 4001u64,
+                _ => std.test.fail_msg("not an agent event"),
+            }
             match out[0u64] {
                 .Agent(ev) => assert ev.token == "tok" && ev.owner == "claude:s" && ev.state == .NeedsYou && ev.at_ns == 0x1_0000_0002u64,
                 _ => std.test.fail_msg("not an agent event"),
