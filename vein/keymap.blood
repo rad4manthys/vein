@@ -44,6 +44,8 @@ priv enum BtAction {
     JumpNextPrompt,
     ClearScrollback,
     NextAgent,
+    /// Switches the window between the terminals and Code.
+    ToggleCodeView,
     /// A palette row for one pane's agent; not bindable.
     FocusAgent(u64),
     SendText(u64),
@@ -111,7 +113,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 47] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 48] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -155,6 +157,7 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 47] = [
     (BtAction.FontReset, "reset_font_size"),
     (BtAction.ReloadConfig, "reload_config"),
     (BtAction.NextAgent, "next_agent"),
+    (BtAction.ToggleCodeView, "toggle_code_view"),
     (BtAction.JumpPrevPrompt, "jump_to_prompt:-1"),
     (BtAction.JumpNextPrompt, "jump_to_prompt:1"),
     (BtAction.ClearScrollback, "clear_screen"),
@@ -163,13 +166,14 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 47] = [
 
 /// Single source of truth for canonical named and punctuation key tokens, shared between
 /// `km_parse_key_name` and `km_push_key_name`.
-priv const KM_CANONICAL_KEYS: [(i32, str); 36] = [
+priv const KM_CANONICAL_KEYS: [(i32, str); 37] = [
     (45i32, "minus"),
     (61i32, "equal"),
     (43i32, "plus"),
     (44i32, "comma"),
     (46i32, "period"),
     (47i32, "slash"),
+    (59i32, "semicolon"),
     (92i32, "backslash"),
     (91i32, "left_bracket"),
     (93i32, "right_bracket"),
@@ -242,6 +246,7 @@ priv fn km_parse_key_name(lower: str) -> Option<i32> {
         "," => .Some(44i32),
         "." => .Some(46i32),
         "/" => .Some(47i32),
+        ";" => .Some(59i32),
         "\\" => .Some(92i32),
         "[" => .Some(91i32),
         "]" => .Some(93i32),
@@ -435,6 +440,7 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Cmd+0", platform, .FontReset)
             km_set_default(mut bindings, "Cmd+Shift+,", platform, .ReloadConfig)
             km_set_default(mut bindings, "Cmd+Shift+A", platform, .NextAgent)
+            km_set_default(mut bindings, "Ctrl+;", platform, .ToggleCodeView)
             km_set_default(mut bindings, "Cmd+Up", platform, .JumpPrevPrompt)
             km_set_default(mut bindings, "Cmd+Down", platform, .JumpNextPrompt)
             km_set_default(mut bindings, "Cmd+K", platform, .ClearScrollback)
@@ -478,6 +484,7 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Ctrl+0", platform, .FontReset)
             km_set_default(mut bindings, "Ctrl+Shift+,", platform, .ReloadConfig)
             km_set_default(mut bindings, "Ctrl+Shift+A", platform, .NextAgent)
+            km_set_default(mut bindings, "Ctrl+;", platform, .ToggleCodeView)
             km_set_default(mut bindings, "Ctrl+Shift+Up", platform, .JumpPrevPrompt)
             km_set_default(mut bindings, "Ctrl+Shift+Down", platform, .JumpNextPrompt)
             km_set_default(mut bindings, "Ctrl+Shift+K", platform, .ClearScrollback)
@@ -534,6 +541,7 @@ priv fn km_fold_shifted_key(code: i32) -> i32 {
         41i32 => 48i32,
         95i32 => 45i32,
         43i32 => 61i32,
+        58i32 => 59i32,
         123i32 => 91i32,
         125i32 => 93i32,
         124i32 => 92i32,
@@ -621,6 +629,7 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .Paste
         | .ReloadConfig
         | .NextAgent
+        | .ToggleCodeView
         | .FocusAgent(_)
         | .ClearScrollback
         | .SendText(_) => false,
@@ -961,6 +970,7 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Find", "Edit", .OpenFind)
     km_push_palette_cmd(mut out, bindings, platform, "Clear Scrollback", "Edit", .ClearScrollback)
 
+    km_push_palette_cmd(mut out, bindings, platform, "Toggle Code View", "View", .ToggleCodeView)
     km_push_palette_cmd(mut out, bindings, platform, "Increase Font Size", "View", .FontIncrease)
     km_push_palette_cmd(mut out, bindings, platform, "Decrease Font Size", "View", .FontDecrease)
     km_push_palette_cmd(mut out, bindings, platform, "Reset Font Size", "View", .FontReset)

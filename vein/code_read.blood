@@ -1,0 +1,240 @@
+/// Reading the two sides of a file for the Code view: the blob in `HEAD` and the file on disk.
+/// The disk side never follows a symlink below the repository root, never opens anything but a
+/// regular file without blocking, and checks sizes on what it opened.
+namespace vein
+
+priv const CODE_MODE_LINK: u32 = 0xA000u32
+priv const CODE_MODE_SUBMODULE: u32 = 0xE000u32
+priv const CODE_MODE_FILE: u32 = 0x81A4u32
+priv const CODE_MODE_EXEC: u32 = 0x81EDu32
+priv const CODE_LINK_MAX: u64 = 4_096u64
+
+/// One side of a diff. `mode` is Git's (0: the file is not on this side). `data` is empty when the
+/// content was not read: `large` (over the limit) or `problem` says why.
+priv struct CodeBlob {
+    mode: u32 = 0u32,
+    size: u64 = 0u64,
+    data: Vec<u8> = [],
+    large: bool = false,
+    problem: str = "",
+}
+
+priv fn code_problem(why: str) -> CodeBlob { CodeBlob { mode: CODE_MODE_FILE, problem: why.clone() } }
+
+priv fn code_text_blob(mode: u32, text: str) -> CodeBlob {
+    CodeBlob { mode: mode, size: text.len(), data: std.bytes.of_str(text) }
+}
+
+/// A path from Git that stays below the root and outside `.git`.
+priv fn code_path_ok(rel: str) -> bool {
+    if rel.is_empty() || rel.contains("\0") { return false }
+    for part in rel.split("/") {
+        if part == "" || part == "." || part == ".." || part == ".git" { return false }
+    }
+    true
+}
+
+/// `rel` under `root` on disk; absent is a `CodeBlob` with mode 0.
+priv fn code_read_disk(root: str, rel: str, max: u64) -> CodeBlob needs { std.sys.Fs, std.os.Libc } {
+    if !code_path_ok(rel) { return code_problem("not a path inside the repository") }
+    try {
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(root)?
+        defer dir.close_quiet()
+        code_read_below(dir.borrow_dir(), root, rel, rel, max)?
+    } catch {
+        std.os.Errno { code } => code_errno_blob(code),
+        std.sys.IoError { .. } => code_problem("could not read the file"),
+    }
+}
+
+priv fn code_errno_blob(code: i32) -> CodeBlob {
+    if code == std.os.ENOENT { return CodeBlob {} }
+    if code == std.os.ELOOP || code == std.os.ENOTDIR {
+        return code_problem("a directory on the way is a symlink or a file")
+    }
+    if code == std.os.EACCES { return code_problem("permission denied") }
+    code_problem("could not open the file")
+}
+
+/// Walks `rest` one directory at a time, each opened without following links.
+priv fn code_read_below(
+    dir: std.os.BorrowedDirFd, root: str, rel: str, rest: str, max: u64,
+) -> CodeBlob needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let n: u64 = rest.len()
+    let slash: u64 = std.bytes.find_byte(rest, 0u64, n, '/')
+    if slash >= n { return code_read_leaf(dir, root, rel, rest, max)? }
+    let next: std.os.DirFd = dir.open_dir_at_nofollow(rest[0u64..slash])?
+    defer next.close_quiet()
+    code_read_below(next.borrow_dir(), root, rel, rest[slash + 1u64..n], max)?
+}
+
+priv fn code_read_leaf(
+    dir: std.os.BorrowedDirFd, root: str, rel: str, leaf: str, max: u64,
+) -> CodeBlob needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd: std.os.Fd = try {
+        dir.open_at_bytes(std.bytes.of_str(leaf).view_of(), flags, 0u32)?
+    } catch {
+        // `O_NOFOLLOW` refuses a link with `ELOOP`: its target is the content.
+        std.os.Errno { code } if code == std.os.ELOOP => return code_read_link(dir, leaf)?,
+        _ => ?,
+    }
+    defer std.os.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    if st.kind is std.sys.FileKind.Dir { return code_read_submodule(root, rel) }
+    if !(st.kind is std.sys.FileKind.File) { return code_problem("not a regular file") }
+    let mode: u32 = if (st.mode & 0o100u16) != 0u16 { CODE_MODE_EXEC } else { CODE_MODE_FILE }
+    if st.len > max { return CodeBlob { mode: mode, size: st.len, large: true } }
+    let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_fd(fd, max)?
+    CodeBlob { mode: mode, size: raw.len(), data: std.bytes.Bytes.into_vec(move raw) }
+}
+
+priv fn code_read_link(
+    dir: std.os.BorrowedDirFd, leaf: str,
+) -> CodeBlob needs { std.os.Libc } fails { std.os.Errno } {
+    let buf: Vec<u8> = Vec.filled<u8>(CODE_LINK_MAX, 0u8)
+    let n: u64 = dir.readlinkat(leaf, mut buf.items.slice_mut(0u64, CODE_LINK_MAX))?
+    CodeBlob { mode: CODE_MODE_LINK, size: n, data: buf.slice(0u64, n) }
+}
+
+/// A directory where `HEAD` or the index has a file or a submodule: only a checked out submodule
+/// has content, the commit it is at, written as `git diff` writes it.
+priv fn code_read_submodule(root: str, rel: str) -> CodeBlob needs { std.sys.Fs } {
+    let path: str = std.path.join(root, rel)
+    try {
+        let sub: git.Repo = git.discover(path)?
+        if sub.root == root { return CodeBlob {} }
+        match git.refs.resolve_head(sub)? {
+            .Some(id) => code_text_blob(CODE_MODE_SUBMODULE, "Subproject commit ${id.to_hex()}\n"),
+            .None => CodeBlob {},
+        }
+    } catch {
+        git.Error.NotARepo => CodeBlob {},
+        std.sys.IoError { .. } => code_problem("could not read the submodule"),
+        other => code_problem("could not read the submodule: ${other}"),
+    }
+}
+
+/// `rel` in the tree of `HEAD`; absent (also with no commit yet) is a `CodeBlob` with mode 0.
+priv fn code_read_head(
+    mut store: git.object.Store, tree: Option<git.Oid>, rel: str, max: u64,
+) -> CodeBlob needs { std.sys.Fs } {
+    let .Some(root_tree) = tree else { return CodeBlob {} }
+    try {
+        let entry: git.object.TreeEntry = store.read_tree_path(root_tree, rel)?
+        if entry.is_dir() { return CodeBlob {} }
+        if entry.is_gitlink() {
+            return code_text_blob(CODE_MODE_SUBMODULE, "Subproject commit ${entry.oid.to_hex()}\n")
+        }
+        let size: u64 = store.read_header(entry.oid)?.size
+        if size > max { return CodeBlob { mode: entry.mode, size: size, large: true } }
+        CodeBlob { mode: entry.mode, size: size, data: store.read_blob(entry.oid)? }
+    } catch {
+        git.Error.PathNotFound => CodeBlob {},
+        std.sys.IoError { .. } => code_problem("could not read the file from HEAD"),
+        other => code_problem("could not read the file from HEAD: ${other}"),
+    }
+}
+
+/// A file looked up by the raw bytes of its index path, for names no `str` spells.
+@derive(Copy)
+priv enum CodeRawState { Same, Changed, Gone }
+
+/// `.Changed` also when it cannot be told: not a regular file, unreadable, or too large to hash.
+priv fn code_raw_state(root: str, ix: git.index.Index, at: u64, written_s: i64) -> CodeRawState
+    needs { std.sys.Fs, std.os.Libc }
+{
+    try {
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(root)?
+        defer dir.close_quiet()
+        let .Some(entry) = ix.entry(at) else { return .Changed }
+        code_raw_below(dir.borrow_dir(), entry.path(ix), ix, at, written_s)?
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT || code == std.os.ENOTDIR { .Gone } else { .Changed },
+        std.sys.IoError { .. } => .Changed,
+    }
+}
+
+priv fn code_raw_below(
+    dir: std.os.BorrowedDirFd, rest: [u8], ix: git.index.Index, at: u64, written_s: i64,
+) -> CodeRawState needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let slash: u64 = std.bytes.find_byte(rest, 0u64, rest.len, '/')
+    if slash < rest.len {
+        let next: std.os.DirFd = dir.open_dir_at_nofollow_bytes(rest[0u64..slash])?
+        defer next.close_quiet()
+        return code_raw_below(next.borrow_dir(), rest[slash + 1u64..rest.len], ix, at, written_s)?
+    }
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd: std.os.Fd = dir.open_at_bytes(rest, flags, 0u32)?
+    defer std.os.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    let .Some(entry) = ix.entry(at) else { return .Changed }
+    let executable: bool = (st.mode & 0o100u16) != 0u16
+    if !(st.kind is std.sys.FileKind.File) || (entry.mode & 0xF000u32) != 0x8000u32
+        || executable != ((entry.mode & 0o100u32) != 0u32) || entry.size.to_u64() != st.len
+    {
+        return .Changed
+    }
+    let mtime_s: i64 = st.modified.ns / 1_000_000_000i64
+    // An untouched stat is enough, unless the file was written as late as the index (racy).
+    if mtime_s == entry.mtime_s.to_i64() && mtime_s < written_s
+        && ix.entry_mtime_ns(at) == .Some((st.modified.ns % 1_000_000_000i64).to_u32())
+    {
+        return .Same
+    }
+    if st.len > CODE_STATUS_MAX { return .Changed }
+    let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_fd(fd, CODE_STATUS_MAX)?
+    if ix.entry_oid(at) == .Some(git.Oid.hash_object(ix.object, .Blob, data.view_of())) { .Same } else { .Changed }
+}
+
+/// Why `rel` under `root` may not be handed to an editor, or nothing: only a regular file that is
+/// there, reached without following a link.
+priv fn code_check_edit(root: str, rel: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if rel.ends_with("/") { return .Some("it is a nested repository") }
+    if !code_path_ok(rel) { return .Some("not a path inside the repository") }
+    let why: str = try {
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(root)?
+        defer dir.close_quiet()
+        code_check_below(dir.borrow_dir(), rel)?
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT {
+            "it is deleted"
+        } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+            "a directory on the way is a symlink or a file"
+        } else if code == std.os.EACCES {
+            "permission denied"
+        } else {
+            "it could not be opened"
+        },
+        std.sys.IoError { .. } => "it could not be read",
+    }
+    if why.is_empty() { .None } else { .Some(why) }
+}
+
+priv fn code_check_below(
+    dir: std.os.BorrowedDirFd, rest: str,
+) -> str needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let n: u64 = rest.len()
+    let slash: u64 = std.bytes.find_byte(rest, 0u64, n, '/')
+    if slash < n {
+        let next: std.os.DirFd = dir.open_dir_at_nofollow(rest[0u64..slash])?
+        defer next.close_quiet()
+        return code_check_below(next.borrow_dir(), rest[slash + 1u64..n])?
+    }
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd: std.os.Fd = try {
+        dir.open_at_bytes(std.bytes.of_str(rest).view_of(), flags, 0u32)?
+    } catch {
+        std.os.Errno { code } if code == std.os.ELOOP => return "it is a symlink",
+        _ => ?,
+    }
+    defer std.os.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    if st.kind is std.sys.FileKind.Dir {
+        "it is a directory"
+    } else if st.kind is std.sys.FileKind.File {
+        ""
+    } else {
+        "it is not a regular file"
+    }
+}

@@ -53,6 +53,22 @@ priv const BT_WIN_HOTKEY_PRESETS: [str; 4] = [
     "ctrl+shift+grave",
 ]
 
+/// Whether the global quick-terminal shortcut is the chord that switches to Code, which then never
+/// reaches a window.
+priv fn ch_hotkey_hides_code_view(m: BtWinModel) -> bool {
+    let hotkey: str = m.cfg.quick_terminal_hotkey.trim()
+    if hotkey.is_empty() {
+        return false
+    }
+    let .Some(chord) = km_parse_chord(hotkey, m.platform) else { return false }
+    for entry in m.palette_entries {
+        if entry.action is .ToggleCodeView {
+            return entry.shortcut == km_format_chord_display(chord, m.platform)
+        }
+    }
+    false
+}
+
 priv fn ch_is_windows_ui(platform: ui.terminal.HostPlatform) -> bool {
     (std.os.target() is .Windows) && !(platform is .MacOs)
 }
@@ -308,6 +324,10 @@ priv struct BtWinModel {
     /// The weights of `weights_family` as bits over [[BT_FONT_WEIGHTS]], looked up with `fonts`.
     priv weights: u64 = 0,
     priv weights_family: str = "",
+    /// Whether this window shows Code instead of the terminals.
+    priv code_open: bool = false,
+    /// Zero until Code is first opened, then one.
+    priv code: Vec<CodeView> = [],
     /// Trailing width in logical points reserved for host-drawn Windows 11 caption buttons (`0.0` elsewhere).
     priv caption_right_inset: f32 = 0.0,
 }
@@ -1962,6 +1982,7 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .Paste => "doc.on.clipboard",
         .OpenFind => "magnifyingglass",
         .ClearScrollback => "trash",
+        .ToggleCodeView => "command",
         .FontIncrease => "textformat.size.larger",
         .FontDecrease => "textformat.size.smaller",
         .FontReset => "textformat.size",
@@ -3197,6 +3218,10 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, width: f32, mut v: u
         v.col("rows", ui.Box { style: v.style(card_style(pal)) }) { mut v =>
             ch_settings_segments(mut v, "shortcut", pal, "Global shortcut", hk_opts.view_of(), sub, hk_layout)
         }
+        if ch_hotkey_hides_code_view(m) {
+            v.text("taken", "This chord also switches to Code; the global shortcut takes it first.",
+                ch_text_style(mut v, ch_muted(pal), 12.0, ui.FACE_REGULAR))
+        }
     }
     v.col("config", ui.Box.col(6.0)) { mut v =>
         ch_section_label(mut v, pal, "Config file")
@@ -3731,7 +3756,11 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
                 bt_draw_tab_bar(m, pal, bar_h, mut v)
             }
             v.stack("bt_ws_stack", ui.Box.fill()) { mut v =>
-                bt_draw_workspace(m, pal, avail_w, avail_h, mut v)
+                if m.code_open {
+                    code_draw(m, pal, mut v)
+                } else {
+                    bt_draw_workspace(m, pal, avail_w, avail_h, mut v)
+                }
                 if bar_h <= 0.0 && m.ws.tabs.len() == 1 {
                     if tab_progress(m, m.ws.tabs[0]) is .Some(prog) {
                         draw_progress_bar(mut v, "bt_top_prog", ui.Color.clear(), progress_color(pal, prog.state), prog, avail_w)

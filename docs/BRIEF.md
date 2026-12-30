@@ -31,7 +31,7 @@ The owner replaces Alacritty + tmux for daily agent work with one window that is
 9. Claude Code first, through its hooks; the event format is documented so Codex and Cursor can follow.
 
 **Code**
-10. Ctrl+backtick switches between Agents and Code without losing focus, scroll or input in either.
+10. `Ctrl+;` switches between Agents and Code without losing focus, scroll or input in either.
 11. Code view lists changed files of the pane's repository and shows a syntax-highlighted diff. Editing opens `$EDITOR` in a pane.
 
 ## Out of scope for v1

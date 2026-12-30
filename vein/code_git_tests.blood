@@ -1,0 +1,406 @@
+/// Tests for the Code view's data side: the safe text, and scans and diffs of repositories the
+/// tests create with `git` in a temporary directory.
+namespace vein
+
+/// Runs `script` in `dir` with `sh`, away from the user's Git configuration.
+priv fn codet_sh(dir: str, script: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-ec")
+    std.sys.arg(mut cmd, script)
+    cmd.cwd = dir.clone()
+    cmd.env = .Some([
+        "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+    ])
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        if out.status is .Code(code) && code == 0u8 { return true }
+        dbg(out.stderr)
+        false
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// One line per file: status, `S` staged, `U` unstaged, counts (`?` unknown) and label.
+priv fn codet_list(snap: CodeSnapshot) -> str {
+    let out: str = ""
+    for f in snap.files {
+        let s: str = if f.staged { "S" } else { "-" }
+        let u: str = if f.unstaged { "U" } else { "-" }
+        let n: str = if f.counted { "+${f.added} -${f.removed}" } else { "?" }
+        out.push("${f.kind} ${s}${u} ${n} ${f.label}\n")
+    }
+    out.replace("CodeKind.", "")
+}
+
+/// One line per row: kind, old and new line numbers and text.
+priv fn codet_rows(d: CodeDiff) -> str {
+    let out: str = ""
+    for r in d.rows { out.push("${r.kind} ${r.old_no} ${r.new_no} ${r.text}\n") }
+    out.replace("CodeRowKind.", "")
+}
+
+priv fn codet_diff(snap: CodeSnapshot, path: str) -> CodeDiff
+    needs { std.test.Asserts, std.sys.Fs, std.os.Libc }
+{
+    for f in snap.files {
+        if f.path != path { continue }
+        return match code_diff(snap.root, f) {
+            .Ok(d) => d,
+            .Err(e) => {
+                dbg(e)
+                assert false
+                CodeDiff { path: "", rows: [], spans: [] }
+            },
+        }
+    }
+    dbg(path.clone())
+    assert false
+    CodeDiff { path: "", rows: [], spans: [] }
+}
+
+priv fn codet_scan(dir: str) -> CodeSnapshot
+    needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
+{
+    match code_scan(dir) {
+        .Ok(s) => s,
+        .Err(e) => {
+            dbg(e)
+            assert false
+            CodeSnapshot { root: "", branch: "", files: [], more: 0u64, took_ns: 0u64 }
+        },
+    }
+}
+
+test "text that reaches the screen has no control or invisible characters" {
+    let long: str = std.text.repeat("a", 1_999u64)
+    let cases: Vec<(str, str)> = [
+        ("plain text é 漢", "plain text é 漢"),
+        ("a\tb\t\tc", "a       b               c"),
+        ("\x1b]52;c;aGk=\x07", "␛]52;c;aGk=␇"),
+        ("\x1b]0;title\x07\x1b[2J", "␛]0;title␇␛[2J"),
+        ("a\r\n\0\x7f", "a␍␊␀␡"),
+        ("c1 \u{9b} \u{85}", "c1 <U+009B> <U+0085>"),
+        ("\u{202e}abc\u{202c} \u{2066}x\u{2069} \u{200f}", "<U+202E>abc<U+202C> <U+2066>x<U+2069> <U+200F>"),
+        ("a\u{200b}b\u{feff}c\u{2028}d\u{e0041}", "a<U+200B>b<U+FEFF>c<U+2028>d<U+E0041>"),
+        ("${long}bc", "${long}b…"),
+        ("${long}\u{202e}", "${long}…"),
+    ]
+    for (raw, want) in cases {
+        assert code_safe_label(raw) == want
+    }
+}
+
+test "spans move with the safe text and still cover it" {
+    let raw: str = "let\t\u{202e}x = \"\x1b\" // é"
+    let lexed: Vec<syntax.Span> = []
+    let lexer: syntax.Lexer = syntax.start("rs")
+    syntax.lex_line(mut lexer, raw, mut lexed)
+    let spans: Vec<syntax.Span> = []
+    let text: str = code_safe(raw, lexed.view_of(), mut spans)
+    assert text == "let     <U+202E>x = \"␛\" // é"
+    let at: u64 = 0u64
+    for s in spans {
+        assert s.start == at
+        assert s.end > s.start && text.is_char_boundary(s.end)
+        at = s.end
+    }
+    assert at == text.len()
+    assert text[0u64..spans[0u64].end] == "let" && spans[0u64].tone is .Keyword
+    assert spans[spans.len() - 1u64].tone is .Comment
+}
+
+test "global excludes hide files and whole directories" {
+    let rules: walk.Ignore = code_excludes("*.swp\nbuild/\n**/.tool/local.json\n")
+    let cases: Vec<(str, bool)> = [
+        ("a.swp", true), ("src/a.swp", true), ("build/x", true), ("a/build/x", true),
+        ("x/.tool/local.json", true), ("build", false), ("src/a.rs", false), ("nested/", false),
+    ]
+    for (path, want) in cases {
+        assert code_excluded(rules, path) == want
+    }
+}
+
+priv const CODET_CHANGES: str = r#"
+git init -q -b main sub-source && (cd sub-source && echo s > s && git add s && git commit -qm s && echo t > s && git commit -qam t)
+git init -q -b main repo && cd repo
+for f in both gone gone-staged kept mode retype nonl 'with space' ünïcode -dash +plus renamed; do printf 'one\ntwo\nthree\n' > "./$f"; done
+printf 'a\0b' > bin; ln -s both link; printf '*.log\n' > .gitignore
+git -c protocol.file.allow=always submodule -q add ../sub-source sub
+git add -A; git commit -qm base
+printf 'one\nTWO\nthree\n' > both; git add both; printf 'one\nTWO\nthree\nfour\n' > both
+rm gone; git rm -q gone-staged; git rm -q --cached kept
+chmod +x mode; rm retype; ln -s both retype; rm link; ln -s /etc/passwd link
+printf 'one\ntwo\nthree' > nonl
+for f in 'with space' ünïcode -dash +plus; do echo more >> "./$f"; done
+printf 'a\0c' > bin; git mv renamed renamed2
+echo n > added; git add added; echo n > "$(printf 'new\nline')"
+mkdir -p dir/deep; echo u > dir/deep/u; echo i > x.log; git init -q nested; echo x > nested/x
+git -C sub checkout -q HEAD~1; git add sub
+"#
+
+test "a scan and its diffs match git on the usual changes" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-code")?
+        assert codet_sh(tmp.path(), CODET_CHANGES)
+        let snap: CodeSnapshot = codet_scan(std.path.join(tmp.path(), "repo/dir/deep"))
+        assert snap.branch == "main" && snap.more == 0u64 && snap.root.ends_with("/repo")
+        let want: Vec<str> = [
+            "Modified -U +1 -0 +plus",
+            "Modified -U +1 -0 -dash",
+            "Added S- +1 -0 added",
+            "Modified -U ? bin",
+            "Modified SU +2 -1 both",
+            "Deleted -U +0 -3 gone",
+            "Deleted S- +0 -3 gone-staged",
+            "Deleted S- +0 -3 kept",
+            "Modified -U +1 -1 link",
+            "Modified -U +0 -0 mode",
+            "Modified -U +1 -1 nonl",
+            "Deleted S- +0 -3 renamed",
+            "Added S- +3 -0 renamed2",
+            "TypeChanged -U +1 -3 retype",
+            "Modified S- +1 -1 sub",
+            "Modified -U +1 -0 with space",
+            "Modified -U +1 -0 ünïcode",
+            "Untracked -U +1 -0 dir/deep/u",
+            "Untracked -U +3 -0 kept",
+            "Untracked -U ? nested/",
+            "Untracked -U +1 -0 new␊line",
+        ]
+        assert codet_list(snap) == "${std.text.join(want, "\n")}\n"
+
+        let cases: Vec<(str, Vec<str>)> = [
+            ("both", ["Hunk 0 0 @@ -1,3 +1,4 @@", "Context 1 1 one", "Removed 2 0 two", "Added 0 2 TWO", "Context 3 3 three", "Added 0 4 four"]),
+            ("nonl", ["Hunk 0 0 @@ -1,3 +1,3 @@", "Context 1 1 one", "Context 2 2 two", "Removed 3 0 three", "Added 0 3 three", "Note 0 0 No newline at end of file"]),
+            ("mode", ["Note 0 0 mode 100644 -> 100755", "Note 0 0 no change in content against HEAD"]),
+            ("bin", ["Note 0 0 binary file: old 3 bytes, new 3 bytes"]),
+            ("link", ["Note 0 0 symbolic link: the text below is its target", "Hunk 0 0 @@ -1 +1 @@", "Removed 1 0 both", "Note 0 0 No newline at end of file", "Added 0 1 /etc/passwd", "Note 0 0 No newline at end of file"]),
+            ("nested/", ["Note 0 0 nested repository: open a terminal inside it to see its changes"]),
+        ]
+        for (path, rows) in cases {
+            assert codet_rows(codet_diff(snap, path)) == "${std.text.join(rows, "\n")}\n"
+        }
+        let sub: str = codet_rows(codet_diff(snap, "sub"))
+        assert sub.contains("Removed 1 0 Subproject commit ") && sub.contains("Added 0 1 Subproject commit ")
+        tmp.close()?
+    }
+}
+
+priv const CODET_STATES: str = r#"
+git init -q -b main unborn && (cd unborn && printf '1\n2\n' > f && git add f && echo 3 >> f)
+git init -q -b main conflict && cd conflict && printf 'a\nb\nc\n' > f && git add f && git commit -qm base
+git checkout -qb other && printf 'a\nB\nc\n' > f && git commit -qam other
+git checkout -q main && printf 'a\nZ\nc\n' > f && git commit -qam main && { git merge -q other >/dev/null 2>&1 || true; }
+cd .. && git init -q -b main detached && (cd detached && echo 1 > f && git add f && git commit -qm 1 && echo 2 > f && git commit -qam 2 && git checkout -q HEAD~1)
+git init -q -b main main && (cd main && echo 1 > f && git add f && git commit -qm 1 && git worktree add -q ../linked -b side && echo 2 >> ../linked/f)
+mkdir plain
+"#
+
+test "no commits, conflicts, a detached head and a linked worktree" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-code")?
+        assert codet_sh(tmp.path(), CODET_STATES)
+        let cases: Vec<(str, str, str)> = [
+            ("unborn", "main", "Added SU +3 -0 f\n"),
+            ("conflict", "main", "Conflict -U +4 -0 f\n"),
+            ("detached", "", ""),
+            ("linked", "side", "Modified -U +1 -0 f\n"),
+        ]
+        for (dir, branch, files) in cases {
+            let snap: CodeSnapshot = codet_scan(std.path.join(tmp.path(), dir))
+            assert codet_list(snap) == files
+            if dir == "detached" {
+                assert snap.branch.len() == 7u64
+            } else {
+                assert snap.branch == branch
+            }
+        }
+        let conflict: str = codet_rows(codet_diff(codet_scan(std.path.join(tmp.path(), "conflict")), "f"))
+        assert conflict.contains("Added 0 2 <<<<<<< HEAD")
+        assert code_scan(std.path.join(tmp.path(), "plain")) is .Err(.NoRepository)
+        tmp.close()?
+    }
+}
+
+priv const CODET_HOSTILE: str = r#"
+git init -q -b main repo && cd repo
+echo ok > evil; echo p > pipe; mkdir d; echo in > d/in; echo t > touched; git add -A; git commit -qm base
+printf 'x \033]52;c;aGk=\007 \033]0;pwn\007 \033[2J \342\200\256abc\n' > evil
+cp evil "$(printf 'n\033]0;t\007\033[2J\342\200\256x')"
+printf 'bad \377 utf8\n' > latin
+rm pipe; mkfifo pipe; mkfifo loose; ln -s /etc/passwd passwd; mv d moved; ln -s moved d
+git config core.fsmonitor 'touch ../ran-fsmonitor'
+git config filter.evil.clean 'touch ../ran-clean; cat'
+git config diff.evil.textconv 'touch ../ran-textconv; cat'
+printf '* filter=evil diff=evil\n' > .gitattributes
+touch -d '2001-01-01' touched
+"#
+
+test "a hostile repository is shown, never run, followed or waited on" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-code")?
+        assert codet_sh(tmp.path(), CODET_HOSTILE)
+        let snap: CodeSnapshot = codet_scan(std.path.join(tmp.path(), "repo"))
+        let list: str = codet_list(snap)
+        assert list.contains(" n␛]0;t␇␛[2J<U+202E>x\n") && !list.contains("\x1b") && !list.contains("loose")
+        let cases: Vec<(str, str)> = [
+            ("evil", "Added 0 1 x ␛]52;c;aGk=␇ ␛]0;pwn␇ ␛[2J <U+202E>abc\n"),
+            ("latin", "Added 0 1 bad \u{fffd} utf8\n"),
+            ("passwd", "Added 0 1 /etc/passwd\n"),
+            ("pipe", "Note 0 0 not a regular file\n"),
+            ("d/in", "Removed 1 0 in\n"),
+        ]
+        for (path, row) in cases {
+            assert codet_rows(codet_diff(snap, path)).contains(row)
+        }
+        // A file asked for through a directory that became a link is refused, not followed.
+        let through: CodeBlob = code_read_disk(snap.root, "d/in", 1_024u64)
+        assert !through.problem.is_empty() && through.data.is_empty()
+        let outside: CodeBlob = code_read_disk(snap.root, "../repo/evil", 1_024u64)
+        assert !outside.problem.is_empty()
+        // Limits are checked on the opened file.
+        assert code_read_disk(snap.root, "evil", 4u64).large
+        for marker in ["ran-fsmonitor", "ran-clean", "ran-textconv"] {
+            assert codet_sh(tmp.path(), "test ! -e ${marker}")
+        }
+        tmp.close()?
+    }
+}
+
+priv const CODET_LIMITS: str = r#"
+git init -q -b main repo && cd repo
+seq 25000 > long; head -c 9000000 /dev/zero | tr '\0' 'a' > huge; { head -c 3000 /dev/zero | tr '\0' 'w'; echo; } > wide
+head -c 3000000 /dev/zero | tr '\0' 'a' > big; printf 'fn a() {\n    /* one\n    two\n    three\n    four\n    five */\n    let x = 1;\n}\n' > c.rs
+git add -A; git commit -qm base
+printf 'fn a() {\n    /* one\n    two\n    three\n    four\n    five */\n    let x = 2;\n}\n' > c.rs
+seq 30000 -1 1 > long; echo >> huge; { head -c 3000 /dev/zero | tr '\0' 'v'; echo; } > wide; echo >> big
+"#
+
+test "large files and long diffs stop at the limits; colour follows the lexer across lines" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-code")?
+        assert codet_sh(tmp.path(), CODET_LIMITS)
+        let snap: CodeSnapshot = codet_scan(std.path.join(tmp.path(), "repo"))
+        for f in snap.files {
+            assert f.counted == (f.path != "huge" && f.path != "big")
+        }
+        assert codet_rows(codet_diff(snap, "huge")).starts_with("Note 0 0 too large to diff: ")
+        // Over 2 MiB a diff still shows, without colour.
+        let big: CodeDiff = codet_diff(snap, "big")
+        assert big.rows.len() > 1u64 && big.spans.is_empty()
+        let long: CodeDiff = codet_diff(snap, "long")
+        assert long.rows.len() == 20_001u64 && long.rows[20_000u64].kind is .Note
+        let wide: CodeDiff = codet_diff(snap, "wide")
+        assert wide.rows[1u64].text.ends_with("w…") && wide.rows[1u64].text.len() == 2_003u64
+        // The hunk starts inside a block comment opened above it.
+        let code: CodeDiff = codet_diff(snap, "c.rs")
+        let row: CodeRow = code.rows[1u64].clone()
+        assert row.text == "    three" && code.spans[row.span_from.to_u64()].tone is .Comment
+        tmp.close()?
+    }
+}
+
+test "CR is dropped only when every line ending on both sides is CRLF" {
+    let cases: Vec<(str, str, str)> = [
+        ("a\r\nb\r\n", "a\r\nc\r\n", "Context 1 1 a\nRemoved 2 0 b\nAdded 0 2 c\n"),
+        ("a\nb\n", "a\r\nb\r\n", "Removed 1 0 a\nRemoved 2 0 b\nAdded 0 1 a␍\nAdded 0 2 b␍\n"),
+        ("a\r\nb\nc\r\n", "a\r\nb\nd\r\n", "Context 1 1 a␍\nContext 2 2 b\nRemoved 3 0 c␍\nAdded 0 3 d␍\n"),
+        ("", "a\r\nb\r\n", "Added 0 1 a\nAdded 0 2 b\n"),
+    ]
+    for (old, new, want) in cases {
+        let d: CodeDiff = CodeDiff { path: "f", rows: [], spans: [] }
+        code_hunks(mut d, old, new)
+        let rows: str = codet_rows(d)
+        assert rows[rows.find("\n")? + 1u64..rows.len()] == want
+    }
+}
+
+priv const CODET_BIG: str = r#"
+git init -q -b main repo && cd repo
+for f in grown edited touched staged; do head -c 70000000 /dev/zero > $f; done; echo a > small
+git add -A; git commit -qm base
+printf x >> grown; printf x | dd of=edited bs=1 seek=5 conv=notrunc status=none
+printf y >> staged; git add staged; echo b >> small; echo n > new
+touch -d '2001-01-01' edited touched staged
+"#
+
+test "a changed file too large for status is listed, and a touched one is not" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-code")?
+        assert codet_sh(tmp.path(), CODET_BIG)
+        let snap: CodeSnapshot = codet_scan(std.path.join(tmp.path(), "repo"))
+        let want: Vec<str> = [
+            "Modified -U ? edited",
+            "Modified -U ? grown",
+            "Modified -U +1 -0 small",
+            "Modified S- ? staged",
+            "Untracked -U +1 -0 new",
+        ]
+        assert codet_list(snap) == "${std.text.join(want, "\n")}\n"
+        assert codet_rows(codet_diff(snap, "grown")).starts_with("Note 0 0 too large to diff: ")
+        tmp.close()?
+    }
+}
+
+priv const CODET_NAMES: str = r#"
+git init -q -b main repo && cd repo
+mkdir "d$(printf '\377')"; bad="$(printf 'bad\377\376')"
+for f in "$bad" "d$(printf '\377')/in" "$bad-edit" "$bad-gone" "$bad-touch" "$bad-staged" "real$(printf '\357\277\275')"; do echo a > "$f"; done
+git add -A; git commit -qm base
+echo b >> "$bad-edit"; rm "$bad-gone"; touch -d '2001-01-01' "$bad-touch"
+echo b >> "$bad-staged"; git add "$bad-staged"; echo b >> "real$(printf '\357\277\275')"
+"#
+
+test "a name that is not UTF-8 is not taken for deleted" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-code")?
+        assert codet_sh(tmp.path(), CODET_NAMES)
+        let snap: CodeSnapshot = codet_scan(std.path.join(tmp.path(), "repo"))
+        let want: Vec<str> = [
+            "Modified -U ? bad\u{fffd}\u{fffd}-edit",
+            "Deleted -U ? bad\u{fffd}\u{fffd}-gone",
+            "Modified S- ? bad\u{fffd}\u{fffd}-staged",
+            "Modified -U +1 -0 real\u{fffd}",
+        ]
+        assert codet_list(snap) == "${std.text.join(want, "\n")}\n"
+        let note: str = "Note 0 0 the name is not valid UTF-8: Vein cannot show this file\n"
+        for name in ["bad\u{fffd}\u{fffd}-edit", "bad\u{fffd}\u{fffd}-gone", "bad\u{fffd}\u{fffd}-staged"] {
+            assert codet_rows(codet_diff(snap, name)) == note
+        }
+        assert codet_rows(codet_diff(snap, "real\u{fffd}")).contains("Added 0 2 b\n")
+        tmp.close()?
+    }
+}
+
+priv const CODET_SUBS: str = r#"
+git init -q -b main lib && (cd lib && echo a > f && git add f && git commit -qm 1)
+git init -q -b main repo && cd repo
+for s in clean dirty loose moved absent; do git -c protocol.file.allow=always submodule add -q ../lib $s; done
+git commit -qm base
+echo b >> dirty/f; echo n > loose/untracked
+(cd moved && echo b >> f && git commit -qam 2)
+rm -rf absent; mkdir absent
+"#
+
+test "a submodule is listed when its commit or its content differs" {
+    provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-code")?
+        assert codet_sh(tmp.path(), CODET_SUBS)
+        let snap: CodeSnapshot = codet_scan(std.path.join(tmp.path(), "repo"))
+        let want: Vec<str> = [
+            "Modified -U +0 -0 dirty",
+            "Modified -U +0 -0 loose",
+            "Modified -U +1 -1 moved",
+        ]
+        assert codet_list(snap) == "${std.text.join(want, "\n")}\n"
+        let dirty: str = codet_rows(codet_diff(snap, "dirty"))
+        assert dirty.contains("Removed 1 0 Subproject commit ") && dirty.contains("-dirty\n")
+        assert codet_rows(codet_diff(snap, "loose")) == "Note 0 0 submodule with untracked files; its commit is unchanged\n"
+        let moved: str = codet_rows(codet_diff(snap, "moved"))
+        assert moved.contains("Added 0 1 Subproject commit ") && !moved.contains("-dirty")
+        tmp.close()?
+    }
+}

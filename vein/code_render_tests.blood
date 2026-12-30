@@ -1,0 +1,167 @@
+namespace vein
+
+priv fn cdt_diff(texts: [str]) -> CodeDiff {
+    let rows: Vec<CodeRow> = Vec.new<CodeRow>()
+    for i in 0u64..texts.len() {
+        rows.push(CodeRow {
+            kind: CodeRowKind.Added,
+            old_no: 0u32,
+            new_no: (i + 1u64).to_u32(),
+            text: texts[i].clone(),
+            span_from: 0u32,
+            span_to: 0u32,
+        })
+    }
+    CodeDiff { path: "a.txt", rows: move rows, spans: Vec.new<syntax.Span>() }
+}
+
+priv fn cdt_render(texts: [str], cols: u64) -> (str, CodeRender) {
+    let bg: vt.Rgb = vt.Rgb { r: 16u8, g: 10u8, b: 13u8 }
+    let fg: vt.Rgb = vt.Rgb { r: 220u8, g: 220u8, b: 220u8 }
+    let drawn: CodeRender = code_render(cdt_diff(texts), cols, code_colors(bg, fg, true))
+    let out: str = ""
+    for b in drawn.bytes.view_of() {
+        if b == 27u8 { out.push("<E>") } else if b < 128u8 { out.push(std.text.from_scalar(b.to_u32())) }
+    }
+    (move out, move drawn)
+}
+
+test "nothing in a row reaches the pane as a control" {
+    let hostile: [str; 6] = [
+        "\x1b]52;c;aGk=\x07",
+        "\x1b]0;title\x1b\\",
+        "\x1b[2J\x1b[31m",
+        "\u{9B}2J\u{9D}0;t\u{9C}",
+        "a\r\nb\x08\x7f\x00",
+        "\u{202E}txt\u{200B}\u{2066}",
+    ]
+    let plain: [str; 6] = ["a", "b", "c", "d", "e", "f"]
+    let (clean, _) = cdt_render(plain, 80u64)
+    let (dirty, drawn) = cdt_render(hostile, 80u64)
+    assert dirty.split("<E>").len() == clean.split("<E>").len()
+    assert !dirty.contains("<E>]")
+    assert dirty.split("\r\n").len() == 6u64
+    let shown = std.text.from_utf8_slice(drawn.bytes.view_of())?
+    for c in shown.chars() {
+        assert c == 27u32 || c == 13u32 || c == 10u32 || (c >= 32u32 && c != 127u32 && !(c >= 0x80u32 && c <= 0x9Fu32))
+        assert !(c >= 0x202Au32 && c <= 0x202Eu32) && c != 0x200Bu32 && c != 0x2066u32
+    }
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(10u64, 80u64, .Dark)
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    pane.feed(drawn.bytes.view_of(), 1u64, mut actions)
+    assert actions.len() == 0u64
+    assert pane.published_title() == ""
+}
+
+test "rows wrap under the gutter and changes are found" {
+    let long: str = ""
+    for _ in 0..25 { long.push("abcde ") }
+    let diff = cdt_diff([long.clone(), "x"])
+    diff.rows.push(CodeRow { kind: CodeRowKind.Context, old_no: 1u32, new_no: 3u32, text: "same", span_from: 0u32, span_to: 0u32 })
+    diff.rows.push(CodeRow { kind: CodeRowKind.Removed, old_no: 2u32, new_no: 0u32, text: "gone", span_from: 0u32, span_to: 0u32 })
+    let black: vt.Rgb = vt.Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    let drawn = code_render(diff, 60u64, code_colors(black, black, true))
+    // 60 columns leave 50 for the 150 characters of the first row.
+    assert drawn.row_line[0u64] == 0u32 && drawn.row_line[1u64] == 3u32 && drawn.row_line[3u64] == 5u32
+    assert drawn.changes.len() == 2u64 && drawn.changes[0u64] == 0u32 && drawn.changes[1u64] == 5u32
+    assert drawn.lines == 6u64
+    for (line, row) in [(0u64, 0u64), (2u64, 0u64), (3u64, 1u64), (5u64, 3u64), (99u64, 3u64)] {
+        assert code_row_at(drawn.row_line.view_of(), line) == row
+    }
+}
+
+/// Every line the pane holds: its scrollback, then its screen.
+priv fn cdt_grid(pane: ui.terminal.PaneState) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    for i in 0u64..pane.term.scrollback_len() {
+        lines.push(pane.term.scrollback_row_text(i))
+    }
+    for i in 0u64..pane.term.rows() {
+        lines.push(pane.term.row_text(i))
+    }
+    lines
+}
+
+/// The text row `i` shows: its lines without their first `skip` cells (the gutter, all ASCII), joined.
+priv fn cdt_row_shown(grid: [str], drawn: CodeRender, i: u64, skip: u64) -> str {
+    let from: u64 = drawn.row_line[i].to_u64()
+    let to: u64 = if i + 1u64 < drawn.row_line.len() { drawn.row_line[i + 1u64].to_u64() } else { drawn.lines }
+    let out: str = ""
+    for line in from..to {
+        let at: u64 = 0u64
+        for c in grid[line].chars() {
+            if at >= skip { out.push(std.text.from_scalar(c)) }
+            at += 1u64
+        }
+    }
+    out
+}
+
+priv fn cdt_draw(mut pane: ui.terminal.PaneState, diff: CodeDiff, cols: u64) -> CodeRender {
+    let black: vt.Rgb = vt.Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    let drawn: CodeRender = code_render(diff, cols, code_colors(black, black, true))
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    pane.feed(drawn.bytes.view_of(), 1u64, mut actions)
+    drawn
+}
+
+priv fn cdt_run(n: u64) -> str {
+    let out: str = ""
+    for i in 0u64..n {
+        out.push(std.text.from_scalar(97u32 + (i % 26u64).to_u32()))
+    }
+    out
+}
+
+test "every character of a row is on the pane, wrapped under the gutter" {
+    // 30 columns: a gutter of 6 leaves 24 for code, and 28 for a hunk header, which is cut.
+    let texts: [str; 6] = [
+        cdt_run(24u64),
+        cdt_run(25u64),
+        cdt_run(80u64),
+        "${cdt_run(23u64)}\u{754C}z",
+        "${cdt_run(23u64)}e\u{301}xy",
+        cdt_run(24u64),
+    ]
+    for text in texts {
+        let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(8u64, 30u64, .Dark)
+        let diff = cdt_diff([text.clone(), "next"])
+        let drawn = cdt_draw(mut pane, diff, 30u64)
+        let grid = cdt_grid(pane)
+        assert cdt_row_shown(grid.view_of(), drawn, 0u64, 6u64) == text
+        assert cdt_row_shown(grid.view_of(), drawn, 1u64, 6u64) == "next"
+    }
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(8u64, 30u64, .Dark)
+    let diff = cdt_diff([cdt_run(40u64)])
+    diff.rows[0u64].kind = CodeRowKind.Hunk
+    let drawn = cdt_draw(mut pane, diff, 30u64)
+    let grid = cdt_grid(pane)
+    assert cdt_row_shown(grid.view_of(), drawn, 0u64, 2u64) == cdt_run(28u64)
+}
+
+test "drawing again leaves no old line behind" {
+    let texts: Vec<str> = Vec.new<str>()
+    for i in 0u64..30u64 {
+        texts.push("row${i}x${cdt_run(40u64)}")
+    }
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(8u64, 40u64, .Dark)
+    let diff = cdt_diff(texts.view_of())
+    let _ = cdt_draw(mut pane, diff, 40u64)
+    for cols in [40u64, 60u64, 100u64] {
+        pane.term.resize_with_pixels(vt.GridSize.new(8u64, cols), .None)
+        let drawn = cdt_draw(mut pane, diff, cols)
+        let grid = cdt_grid(pane)
+        assert pane.term.total_rows() == std.num.max(drawn.lines, 8u64) && grid.len() == pane.term.total_rows()
+        let skip: u64 = code_gutter_cols(code_gutter(diff, cols))
+        for i in [0u64, 7u64, 29u64] {
+            assert cdt_row_shown(grid.view_of(), drawn, i, skip) == texts[i]
+        }
+    }
+    // A short diff after a long one: nothing of the long one stays.
+    let drawn = cdt_draw(mut pane, cdt_diff(["only"]), 100u64)
+    assert pane.term.total_rows() == 8u64 && drawn.lines == 1u64
+    let grid = cdt_grid(pane)
+    for i in 1u64..grid.len() {
+        assert grid[i] == ""
+    }
+}

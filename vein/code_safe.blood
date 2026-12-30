@@ -1,0 +1,87 @@
+/// File text and names are untrusted: nothing reaches the screen as a control byte or an invisible
+/// character (docs/M4-CODE.md). Every label and every diff row goes through `code_safe`.
+namespace vein
+
+priv const CODE_ROW_CHARS: u64 = 2_000u64
+priv const CODE_TAB: u64 = 8u64
+priv const CODE_CUT_MARK: str = "…"
+
+/// Characters that reorder or hide text: bidirectional controls, zero-width and other invisible
+/// format characters, and the line and paragraph separators.
+priv fn code_is_hidden(c: u32) -> bool {
+    c == 0x00ADu32 || c == 0x034Fu32 || c == 0x061Cu32 || c == 0x115Fu32 || c == 0x1160u32
+        || (c >= 0x17B4u32 && c <= 0x17B5u32) || (c >= 0x180Bu32 && c <= 0x180Fu32)
+        || (c >= 0x200Bu32 && c <= 0x200Fu32) || (c >= 0x2028u32 && c <= 0x202Eu32)
+        || (c >= 0x2060u32 && c <= 0x206Fu32) || c == 0x3164u32 || c == 0xFEFFu32
+        || c == 0xFFA0u32 || (c >= 0xFFF0u32 && c <= 0xFFFBu32)
+        || (c >= 0x1BCA0u32 && c <= 0x1BCA3u32) || (c >= 0x1D173u32 && c <= 0x1D17Au32)
+        || (c >= 0xE0000u32 && c <= 0xE0FFFu32)
+}
+
+/// Appends the visible form of `c`, at column `col`, and returns how many columns it took.
+priv fn code_push_visible(mut out: str, c: u32, col: u64) -> u64 {
+    if c == 9u32 {
+        let n: u64 = CODE_TAB - col % CODE_TAB
+        for _ in 0u64..n { std.text.push_byte(mut out, ' ') }
+        return n
+    }
+    if c < 32u32 {
+        std.text.push_scalar(mut out, 0x2400u32 + c)
+        return 1u64
+    }
+    if c == 127u32 {
+        std.text.push_scalar(mut out, 0x2421u32)
+        return 1u64
+    }
+    if (c >= 0x80u32 && c <= 0x9Fu32) || code_is_hidden(c) {
+        let before: u64 = out.len()
+        std.text.push(mut out, "<U+")
+        std.text.push_hex_u64_upper(mut out, c.to_u64(), 4u64)
+        std.text.push(mut out, ">")
+        return out.len() - before
+    }
+    std.text.push_scalar(mut out, c)
+    1u64
+}
+
+/// Makes `raw` (valid UTF-8) safe to show, cut at `CODE_ROW_CHARS` columns. `spans` cover `raw`
+/// without gaps; their copies over the safe text are appended to `out_spans`.
+priv fn code_safe(raw: str, spans: [syntax.Span], mut out_spans: Vec<syntax.Span>) -> str {
+    let out: str = ""
+    let col: u64 = 0u64
+    let i: u64 = 0u64
+    let k: u64 = 0u64
+    let from: u64 = 0u64
+    let cut: bool = false
+    while i < raw.len() {
+        while k < spans.len && spans[k].end <= i {
+            code_push_span(mut out_spans, from, out.len(), spans[k].tone)
+            from = out.len()
+            k += 1u64
+        }
+        let d = std.text.decode_char(raw, i)
+        let mark: u64 = out.len()
+        let wide: u64 = code_push_visible(mut out, d.c, col)
+        if col + wide > CODE_ROW_CHARS {
+            out = out[0u64..mark].clone()
+            cut = true
+            break
+        }
+        col += wide
+        i += d.len
+    }
+    if k < spans.len { code_push_span(mut out_spans, from, out.len(), spans[k].tone) }
+    if cut { std.text.push(mut out, CODE_CUT_MARK) }
+    out
+}
+
+priv fn code_push_span(mut out: Vec<syntax.Span>, start: u64, end: u64, tone: syntax.Tone) {
+    if end > start { out.push(syntax.Span { start: start, end: end, tone: tone }) }
+}
+
+/// A name or branch made safe: `code_safe` without colours.
+priv fn code_safe_label(raw: str) -> str {
+    let none: Vec<syntax.Span> = []
+    let spans: Vec<syntax.Span> = []
+    code_safe(raw, none.view_of(), mut spans)
+}

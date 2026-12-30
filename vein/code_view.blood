@@ -1,0 +1,1284 @@
+/// The Code view: what it shows, when it reads the repository again, its keys and pointer, and its
+/// drawing. The data comes from `code_scan` and `code_diff`; the diff is a pane without a shell.
+namespace vein
+
+priv const CODE_ROW_H_PT: f32 = 24.0
+priv const CODE_HEADER_H_PT: f32 = 36.0
+priv const CODE_LIST_PAD_PT: f32 = 6.0
+/// Below this window width the list is hidden and the header says which file is shown.
+priv const CODE_NARROW_PT: f32 = 480.0
+priv const CODE_SCAN_MIN_NS: u64 = 1_000_000_000u64
+priv const CODE_SCAN_MAX_NS: u64 = 10_000_000_000u64
+priv const CODE_DOUBLE_CLICK_NS: u64 = 400_000_000u64
+/// Lines kept above a change that `n` and `p` jump to.
+priv const CODE_CHANGE_LEAD: u64 = 2u64
+
+priv enum CodePhase { Reading, Ready, NoRepository, Failed(str) }
+
+/// One line of the list: a group header, the "and N more" line, or a file.
+priv struct CodeItem {
+    title: str,
+    file: u64,
+    is_file: bool,
+}
+
+/// What the pane was last drawn from; any difference draws it again.
+@derive(Copy, Eq)
+priv struct CodeDrawn {
+    version: u64,
+    width: f32,
+    height: f32,
+    cell_w: f32,
+    cell_h: f32,
+    font_size: f32,
+    colors: CodeColors,
+    bg: vt.Rgb,
+    fg: vt.Rgb,
+    alpha: f32,
+    faces: (u8, u8, u8, u8),
+}
+
+/// What the next timed read of a repository is worked out from.
+@derive(Copy)
+priv struct CodePace {
+    /// When the last scan came back; 0 before the first.
+    at_ns: u64,
+    /// What that scan cost, its diff included.
+    took_ns: u64,
+    /// Scans in a row that found nothing new, with nothing happening since.
+    quiet: u64,
+}
+
+/// When to scan again: fifty times the cost of the last one, at least one second, doubled for each
+/// quiet scan. The ceiling is a thousand times the cost, between one and ten seconds: a cheap
+/// repository stays quick to show a change, and idle scanning stays within 0.1% of a core.
+/// 0: there is nothing to wait for.
+priv fn code_next_scan_ns(p: CodePace) -> u64 {
+    if p.at_ns == 0u64 {
+        return 0u64
+    }
+    let ceiling: u64 = std.num.min(std.num.max(p.took_ns.saturating_mul(1000u64), CODE_SCAN_MIN_NS), CODE_SCAN_MAX_NS)
+    let wait: u64 = std.num.min(std.num.max(p.took_ns.saturating_mul(50u64), CODE_SCAN_MIN_NS), ceiling)
+    for _ in 0u64..std.num.min(p.quiet, 4u64) {
+        wait = std.num.min(wait * 2u64, ceiling)
+    }
+    p.at_ns.saturating_add(wait)
+}
+
+/// Something happened that may have changed the files: back to the short wait.
+priv fn code_stir(mut c: CodeView) {
+    c.stirred = true
+    c.pace.quiet = 0u64
+}
+
+/// A read that never came back: free the view, and try again after the short wait.
+priv fn code_lost(mut c: CodeView, now_ns: u64) {
+    if c.busy {
+        c.busy = false
+        c.pace = CodePace { at_ns: now_ns, took_ns: 0u64, quiet: 0u64 }
+    }
+}
+
+/// The Code view of one window, made when it is first opened.
+priv struct CodeView {
+    cwd: str = "",
+    /// Bumped when the directory changes; replies for an older one are dropped.
+    seq: u64 = 0u64,
+    phase: CodePhase = CodePhase.Reading,
+    root: str = "",
+    branch: str = "",
+    files: Vec<CodeFile> = [],
+    more: u64 = 0u64,
+    items: Vec<CodeItem> = [],
+    selected: u64 = 0u64,
+    list_top: u64 = 0u64,
+    /// Zero or one: the diff of the selected file.
+    diff: Vec<CodeDiff> = [],
+    version: u64 = 0u64,
+    /// Zero or one, reused for every file.
+    pane: Vec<ui.terminal.PaneState> = [],
+    drawn: Option<CodeDrawn> = .None,
+    drawn_path: str = "",
+    row_line: Vec<u32> = [],
+    /// The old and new line number of each row drawn.
+    shown: Vec<(u32, u32)> = [],
+    changes: Vec<u32> = [],
+    change_at: Option<u64> = .None,
+    want_scan: bool = true,
+    want_diff: bool = false,
+    busy: bool = false,
+    pace: CodePace = CodePace { at_ns: 0u64, took_ns: 0u64, quiet: 0u64 },
+    /// Something happened since the last scan was started.
+    stirred: bool = false,
+    click_file: u64 = 0u64,
+    click_ns: u64 = 0u64,
+    pressing: bool = false,
+    /// The line of an edit that was asked for and not yet checked.
+    ask: Option<u32> = .None,
+    editor: Option<CodeEditorRun> = .None,
+}
+
+// ---- layout ----
+
+@derive(Copy)
+priv struct CodeLayout {
+    /// Zero when the window is too narrow for the list.
+    list_w: f32,
+    top: f32,
+    list_rows: u64,
+    pane: ui.Rect,
+}
+
+priv fn code_layout(win_w: f32, win_h: f32, bar_h: f32) -> CodeLayout {
+    let w: f32 = if std.f32.is_finite(win_w) && win_w > 1.0 { win_w } else { 1.0 }
+    let h: f32 = if std.f32.is_finite(win_h) && win_h > bar_h + 1.0 { win_h } else { bar_h + 1.0 }
+    let list_w: f32 = if w < CODE_NARROW_PT { 0.0 } else { std.f32.floor(ch_clamp_f32(w * 0.28, 180.0, 340.0)) }
+    let left: f32 = if list_w > 0.0 { list_w + BT_DIVIDER_PT } else { 0.0 }
+    let pane_top: f32 = bar_h + CODE_HEADER_H_PT + BT_DIVIDER_PT
+    let room: f32 = h - bar_h - CODE_LIST_PAD_PT * 2.0
+    let list_rows: u64 = if room > CODE_ROW_H_PT { std.f32.floor(room / CODE_ROW_H_PT).to_u64() } else { 1u64 }
+    CodeLayout {
+        list_w,
+        top: bar_h,
+        list_rows,
+        pane: ui.Rect { x: left, y: pane_top, w: std.f32.max(1.0, w - left), h: std.f32.max(1.0, h - pane_top) },
+    }
+}
+
+priv fn code_layout_of(m: BtWinModel) -> CodeLayout {
+    code_layout(m.win_w, m.win_h, bt_chrome_bar_height(m))
+}
+
+// ---- the list ----
+
+priv fn code_list_group(kind: CodeKind) -> u64 {
+    match kind {
+        .Conflict => 0u64,
+        .Modified | .Added | .Deleted | .TypeChanged => 1u64,
+        .Untracked => 2u64,
+    }
+}
+
+priv fn code_items(files: [CodeFile], more: u64) -> Vec<CodeItem> {
+    let names: [str; 3] = ["Conflicts", "Changed", "Untracked"]
+    let items: Vec<CodeItem> = Vec.new<CodeItem>()
+    let last: u64 = 3u64
+    for i in 0u64..files.len() {
+        let group: u64 = code_list_group(files[i].kind)
+        if group != last {
+            items.push(CodeItem { title: names[group].clone(), file: 0u64, is_file: false })
+            last = group
+        }
+        items.push(CodeItem { title: "", file: i, is_file: true })
+    }
+    if more > 0u64 {
+        items.push(CodeItem { title: "and $more more", file: 0u64, is_file: false })
+    }
+    items
+}
+
+/// The first list line to draw so that line `at` stays in sight.
+priv fn code_list_top(top: u64, at: u64, rows: u64, total: u64) -> u64 {
+    let last: u64 = total.saturating_sub(rows)
+    let next: u64 = if at < top {
+        // With the group header above the first file of a group.
+        at.saturating_sub(1u64)
+    } else if rows > 0u64 && at >= top + rows {
+        at + 1u64 - rows
+    } else {
+        top
+    }
+    std.num.min(next, last)
+}
+
+priv fn code_reveal(mut c: CodeView, rows: u64) {
+    for i in 0u64..c.items.len() {
+        if c.items[i].is_file && c.items[i].file == c.selected {
+            c.list_top = code_list_top(c.list_top, i, rows, c.items.len())
+            return
+        }
+    }
+    c.list_top = 0u64
+}
+
+priv fn code_select(mut c: CodeView, index: u64, rows: u64) -> bool {
+    if index >= c.files.len() || index == c.selected {
+        return false
+    }
+    c.selected = index
+    c.diff.clear()
+    c.version += 1u64
+    c.want_diff = true
+    c.change_at = .None
+    c.ask = .None
+    // Another entry may have the same path: it does not take over this one's place in the diff.
+    c.drawn_path = ""
+    code_reveal(mut c, rows)
+    true
+}
+
+// ---- reading the repository ----
+
+/// The entry for `path` of this kind, else any for `path`: a file can be listed twice (deleted, and
+/// untracked after `git rm --cached`).
+priv fn code_find_file(files: [CodeFile], path: str, kind: CodeKind) -> Option<u64> {
+    let other: Option<u64> = .None
+    for i in 0u64..files.len() {
+        if files[i].path == path {
+            if files[i].kind == kind {
+                return .Some(i)
+            }
+            other = .Some(i)
+        }
+    }
+    other
+}
+
+priv struct CodeJob {
+    seq: u64,
+    win_id: u64,
+    cwd: str,
+    /// Scan first, then diff the file at `path` (or the first); otherwise diff `file` under `root`.
+    scan: bool,
+    path: str,
+    kind: CodeKind,
+    root: str,
+    file: Vec<CodeFile>,
+    /// Instead of reading: check the file and work out the editor's command, from the client's
+    /// variables (empty: unset).
+    edit: bool = false,
+    line: u32 = 0u32,
+    visual: str = "",
+    editor: str = "",
+    search: str = "",
+}
+
+priv struct CodeReply {
+    seq: u64,
+    win_id: u64,
+    scan: Option<Result<CodeSnapshot, CodeError>>,
+    /// The entry `diff` is of.
+    path: str,
+    kind: CodeKind,
+    diff: Option<Result<CodeDiff, CodeError>>,
+    /// What the job cost.
+    took_ns: u64,
+    /// What an edit job found; nothing else is set then.
+    edit: Option<Result<CodeEditStart, str>> = .None,
+}
+
+/// The task's side of the queue.
+priv fn code_run_queued(queue: std.sync.Channel<CodeJob>) -> Option<CodeReply>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
+{
+    match queue.try_recv() {
+        .Ok(job) => .Some(code_run_job(move job)),
+        .Err(_) => .None,
+    }
+}
+
+/// Runs off the UI thread.
+priv fn code_run_job(move job: CodeJob) -> CodeReply
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
+{
+    let CodeJob { seq, win_id, cwd, scan, path, kind, root, file, edit, line, visual, editor, search } = move job
+    let started: u64 = std.sys.Clock.now()
+    if edit {
+        let start: Option<Result<CodeEditStart, str>> = if file.len() > 0u64 {
+            .Some(code_edit_start(root, file[0u64], visual, editor, search, line))
+        } else {
+            .None
+        }
+        return CodeReply { seq, win_id, scan: .None, path: move path, kind, diff: .None, took_ns: 0u64, edit: move start }
+    }
+    if !scan {
+        let diff: Option<Result<CodeDiff, CodeError>> = if file.len() > 0u64 {
+            .Some(code_diff(root, file[0u64]))
+        } else {
+            .None
+        }
+        let took_ns: u64 = std.sys.Clock.now().saturating_sub(started)
+        return CodeReply { seq, win_id, scan: .None, path: move path, kind, diff: move diff, took_ns }
+    }
+    // The process's own `getenv` cannot be called from a task; a snapshot of it can.
+    let found: Result<CodeSnapshot, CodeError> = code_scan(cwd)
+    let picked: str = ""
+    let picked_kind: CodeKind = kind
+    let diff: Option<Result<CodeDiff, CodeError>> = .None
+    match found {
+        .Ok(snap) => {
+            if snap.files.len() > 0u64 {
+                let at: u64 = code_find_file(snap.files.view_of(), path, kind) ?? 0u64
+                picked = snap.files[at].path.clone()
+                picked_kind = snap.files[at].kind
+                diff = .Some(code_diff(snap.root, snap.files[at]))
+            }
+        }
+        .Err(_) => {}
+    }
+    let took_ns: u64 = std.sys.Clock.now().saturating_sub(started)
+    CodeReply { seq, win_id, scan: .Some(move found), path: move picked, kind: picked_kind, diff: move diff, took_ns }
+}
+
+priv fn code_copy_file(f: CodeFile) -> CodeFile {
+    CodeFile {
+        path: f.path.clone(),
+        label: f.label.clone(),
+        kind: f.kind,
+        staged: f.staged,
+        unstaged: f.unstaged,
+        added: f.added,
+        removed: f.removed,
+        counted: f.counted,
+    }
+}
+
+/// The work this view wants done now, if any. `cwd` is the focused pane's directory.
+priv fn code_next_job(mut c: CodeView, win_id: u64, cwd: str, focused: bool, now_ns: u64) -> Option<CodeJob> {
+    if cwd != c.cwd {
+        c.cwd = cwd.clone()
+        c.seq += 1u64
+        c.phase = CodePhase.Reading
+        c.files.clear()
+        c.items.clear()
+        c.diff.clear()
+        c.root = ""
+        c.branch = ""
+        c.more = 0u64
+        c.selected = 0u64
+        c.list_top = 0u64
+        c.version += 1u64
+        c.busy = false
+        c.want_scan = true
+        c.drawn_path = ""
+        c.ask = .None
+        c.pace = CodePace { at_ns: 0u64, took_ns: 0u64, quiet: 0u64 }
+    }
+    if c.busy {
+        return .None
+    }
+    if c.ask is .Some(line) {
+        c.ask = .None
+        if c.selected < c.files.len() && c.editor is .None {
+            c.busy = true
+            let file: Vec<CodeFile> = Vec.new<CodeFile>()
+            file.push(code_copy_file(c.files[c.selected]))
+            return .Some(CodeJob {
+                seq: c.seq,
+                win_id,
+                cwd: c.cwd.clone(),
+                scan: false,
+                path: c.files[c.selected].path.clone(),
+                kind: c.files[c.selected].kind,
+                root: c.root.clone(),
+                file: move file,
+                edit: true,
+                line,
+            })
+        }
+    }
+    let next: u64 = code_next_scan_ns(c.pace)
+    let due: bool = focused && next != 0u64 && now_ns >= next
+    let scan: bool = c.want_scan || due
+    if !scan && !(c.want_diff && c.selected < c.files.len()) {
+        return .None
+    }
+    let path: str = if c.selected < c.files.len() { c.files[c.selected].path.clone() } else { "" }
+    let file: Vec<CodeFile> = Vec.new<CodeFile>()
+    if !scan {
+        file.push(code_copy_file(c.files[c.selected]))
+    }
+    let kind: CodeKind = if c.selected < c.files.len() { c.files[c.selected].kind } else { CodeKind.Modified }
+    if scan {
+        c.want_scan = false
+        c.stirred = false
+    }
+    c.want_diff = false
+    c.busy = true
+    .Some(CodeJob { seq: c.seq, win_id, cwd: c.cwd.clone(), scan, path: move path, kind, root: c.root.clone(), file: move file })
+}
+
+/// When the view next wants to wake the window: never while it has no timer to run.
+priv fn code_deadline_ns(c: CodeView, focused: bool) -> Option<u64> {
+    let next: u64 = code_next_scan_ns(c.pace)
+    if !focused || c.busy || next == 0u64 { .None } else { .Some(next) }
+}
+
+priv fn code_files_eq(a: [CodeFile], b: [CodeFile]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i].path != b[i].path || !(a[i].kind == b[i].kind) || a[i].staged != b[i].staged
+            || a[i].unstaged != b[i].unstaged || a[i].added != b[i].added || a[i].removed != b[i].removed
+            || a[i].counted != b[i].counted
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// A diff that only says why there is none.
+priv fn code_note_diff(path: str, note: str) -> CodeDiff {
+    let rows: Vec<CodeRow> = Vec.new<CodeRow>()
+    rows.push(CodeRow { kind: CodeRowKind.Note, old_no: 0u32, new_no: 0u32, text: note.clone(), span_from: 0u32, span_to: 0u32 })
+    CodeDiff { path: path.clone(), rows: move rows, spans: Vec.new<syntax.Span>() }
+}
+
+/// Takes a reply in. True when the window has to be drawn again.
+priv fn code_apply(mut c: CodeView, move reply: CodeReply, list_rows: u64, now_ns: u64) -> bool {
+    let CodeReply { seq, scan, path, kind, diff, took_ns, .. } = move reply
+    if seq != c.seq {
+        return false
+    }
+    c.busy = false
+    let changed: bool = false
+    let scanned: bool = scan is .Some(_)
+    if move scan is .Some(found) {
+        match move found {
+            .Ok(snap) => {
+                let CodeSnapshot { root, branch, files, more, .. } = move snap
+                changed = !(c.phase is .Ready) || root != c.root || branch != c.branch || more != c.more
+                    || !code_files_eq(c.files.view_of(), files.view_of())
+                if changed {
+                    let at: u64 = std.num.min(c.selected, files.len().saturating_sub(1u64))
+                    if c.selected < c.files.len() {
+                        at = code_find_file(files.view_of(), c.files[c.selected].path, c.files[c.selected].kind) ?? at
+                    }
+                    c.items = code_items(files.view_of(), more)
+                    c.files = move files
+                    c.selected = at
+                    c.more = more
+                    c.root = move root
+                    c.branch = move branch
+                    c.phase = CodePhase.Ready
+                    code_reveal(mut c, list_rows)
+                }
+                if c.files.len() == 0u64 && c.diff.len() > 0u64 {
+                    c.diff.clear()
+                    c.version += 1u64
+                }
+            }
+            .Err(err) => {
+                let phase: CodePhase = match move err {
+                    .NoRepository => CodePhase.NoRepository,
+                    .Failed(why) => CodePhase.Failed(move why),
+                }
+                let same: bool = match (c.phase, phase) {
+                    (.NoRepository, .NoRepository) => true,
+                    (.Failed(a), .Failed(b)) => a == b,
+                    _ => false,
+                }
+                changed = !same
+                if changed {
+                    c.phase = move phase
+                    c.files.clear()
+                    c.items.clear()
+                    c.diff.clear()
+                    c.version += 1u64
+                }
+            }
+        }
+    }
+    let wanted: bool = c.selected < c.files.len() && c.files[c.selected].path == path && c.files[c.selected].kind == kind
+    if move diff is .Some(found) {
+        if wanted {
+            let next: CodeDiff = match move found {
+                .Ok(d) => move d,
+                .Err(.Failed(why)) => code_note_diff(path, "could not read: ${code_safe_text(why)}"),
+                .Err(.NoRepository) => code_note_diff(path, "could not read: the repository is gone"),
+            }
+            if c.diff.len() == 0u64 || !code_diff_eq(c.diff[0u64], next) {
+                c.diff.clear()
+                c.diff.push(move next)
+                c.version += 1u64
+                c.change_at = .None
+                changed = true
+            }
+        }
+    }
+    if c.selected < c.files.len() && c.diff.len() == 0u64 && !wanted {
+        c.want_diff = true
+    }
+    if scanned {
+        let quiet: u64 = if changed || c.stirred { 0u64 } else { c.pace.quiet + 1u64 }
+        c.pace = CodePace { at_ns: now_ns, took_ns, quiet }
+    }
+    changed
+}
+
+// ---- the diff pane ----
+
+/// The terminal line at the top of the pane.
+priv fn code_top(pane: ui.terminal.PaneState) -> u64 {
+    pane.term.total_rows().saturating_sub(pane.term.size().rows).saturating_sub(pane.term.viewport_offset())
+}
+
+priv fn code_set_top(mut pane: ui.terminal.PaneState, top: u64) {
+    let last: u64 = pane.term.total_rows().saturating_sub(pane.term.size().rows)
+    pane.term.scroll(vt.ScrollTarget.Bottom)
+    pane.term.scroll(vt.ScrollTarget.Delta((last - std.num.min(top, last)).to_i64()))
+    pane.snap_dirty = true
+    pane.flush_snapshot()
+    pane.dirty = true
+}
+
+/// Where the reader was, taken from what is on screen: by the time the pane is drawn again the diff
+/// may have been replaced, more than once.
+@derive(Copy)
+priv struct CodeAnchor {
+    /// The row at the top and how far into its wrapped lines: exact while the rows are the same.
+    row: u64,
+    sub: u64,
+    /// A numbered line to find again in a changed diff. The old side (`HEAD`) is used while there is
+    /// one, since editing the file does not move it; `new_no` is for a file that has no old side.
+    old_no: u32,
+    new_no: u32,
+    /// Terminal lines from the top to that row; negative when the top is inside it.
+    below: i64,
+}
+
+/// The first row from the top that has an old line, else the nearest above, else the same for new
+/// lines. `shown` holds each drawn row's old and new numbers.
+priv fn code_anchor(shown: [(u32, u32)], row_line: [u32], top: u64) -> CodeAnchor {
+    let row: u64 = code_row_at(row_line, top)
+    let rows: u64 = std.num.min(shown.len(), row_line.len())
+    let sub: u64 = if row < rows { top.saturating_sub(row_line[row].to_u64()) } else { 0u64 }
+    for old_side in [true, false] {
+        let found: Option<u64> = .None
+        for i in row..rows {
+            if (if old_side { shown[i].0 } else { shown[i].1 }) != 0u32 {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .None {
+            for i in 0u64..std.num.min(row, rows) {
+                if (if old_side { shown[i].0 } else { shown[i].1 }) != 0u32 { found = .Some(i) }
+            }
+        }
+        if found is .Some(i) {
+            let old_no: u32 = if old_side { shown[i].0 } else { 0u32 }
+            let new_no: u32 = if old_side { 0u32 } else { shown[i].1 }
+            return CodeAnchor { row, sub, old_no, new_no, below: row_line[i].to_u64().to_i64() - top.to_i64() }
+        }
+    }
+    CodeAnchor { row, sub, old_no: 0u32, new_no: 0u32, below: 0i64 }
+}
+
+/// The row of a changed diff that holds the anchor's line, or the closest line that is left.
+priv fn code_find_row(diff: CodeDiff, at: CodeAnchor) -> u64 {
+    let want: u32 = if at.old_no != 0u32 { at.old_no } else { at.new_no }
+    let best: u64 = 0u64
+    let gap: u32 = std.u32.MAX
+    for i in 0u64..diff.rows.len() {
+        let no: u32 = if at.old_no != 0u32 { diff.rows[i].old_no } else { diff.rows[i].new_no }
+        if no == 0u32 || want == 0u32 { continue }
+        let far: u32 = if no > want { no - want } else { want - no }
+        if far < gap {
+            gap = far
+            best = i
+        }
+    }
+    best
+}
+
+/// The line to put at the top of the redrawn pane so the anchor's row is where it was.
+priv fn code_anchor_top(diff: CodeDiff, row_line: [u32], lines: u64, at: CodeAnchor) -> u64 {
+    let row: u64 = code_find_row(diff, at)
+    if row >= row_line.len() {
+        return 0u64
+    }
+    let start: u64 = row_line[row].to_u64()
+    if at.below >= 0i64 {
+        return start.saturating_sub(at.below.to_u64())
+    }
+    // Inside the row, which may wrap to fewer lines than it did.
+    let end: u64 = if row + 1u64 < row_line.len() { row_line[row + 1u64].to_u64() } else { lines }
+    start + std.num.min(at.below.unsigned_abs(), end.saturating_sub(start + 1u64))
+}
+
+/// Makes the pane match the diff, the window, the theme and the font. Cheap when nothing changed.
+priv fn code_sync(mut win: BtWin, now_ns: u64) {
+    if !win.model.code_open || win.model.code.len() == 0u64 || win.model.panes.len() == 0u64 {
+        return
+    }
+    // While the editor is up the diff is not drawn; it catches up from where it was.
+    if win.model.code[0u64].diff.len() == 0u64
+        || (win.model.code[0u64].editor is .Some(_) && win.model.code[0u64].pane.len() > 0u64)
+    {
+        return
+    }
+    let area: ui.Rect = code_layout_of(win.model).pane
+    let metrics: ui.terminal.CellMetrics = win.model.panes[0u64].state.metrics
+    let theme: ui.terminal.Theme = bt_clone_theme(win.model.theme)
+    let kind: ui.terminal.ThemeKind = if win.model.is_dark { ui.terminal.ThemeKind.Dark } else { ui.terminal.ThemeKind.Light }
+    let next: CodeDrawn = CodeDrawn {
+        version: win.model.code[0u64].version,
+        width: area.w,
+        height: area.h,
+        cell_w: metrics.cell_w,
+        cell_h: metrics.cell_h,
+        font_size: win.model.panes[0u64].state.font_size_pt,
+        colors: code_colors(theme.bg, theme.fg, win.model.is_dark),
+        bg: theme.bg,
+        fg: theme.fg,
+        alpha: bt_effective_bg_alpha(win.model.cfg),
+        faces: (win.reg_face, win.bold_face, win.italic_face, win.bold_italic_face),
+    }
+    if win.model.code[0u64].drawn == .Some(next) {
+        return
+    }
+    if win.model.code[0u64].pane.len() == 0u64 {
+        let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(1u64, 1u64, kind, CODE_MAX_LINES, win.model.platform)
+        win.model.code[0u64].pane.push(move pane)
+    }
+    let diff_path: str = win.model.code[0u64].diff[0u64].path.clone()
+    let anchor: Option<CodeAnchor> = if win.model.code[0u64].drawn_path == diff_path && win.model.code[0u64].row_line.len() > 0u64 {
+        let top: u64 = code_top(win.model.code[0u64].pane[0u64])
+        if top == 0u64 {
+            .None
+        } else {
+            .Some(code_anchor(win.model.code[0u64].shown.view_of(), win.model.code[0u64].row_line.view_of(), top))
+        }
+    } else {
+        .None
+    }
+    let same_rows: bool = match win.model.code[0u64].drawn {
+        .Some(before) => before.version == next.version,
+        .None => false,
+    }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    win.model.code[0u64].pane[0u64].set_custom_theme(move theme, kind)
+    win.model.code[0u64].pane[0u64].bg_alpha = next.alpha
+    win.model.code[0u64].pane[0u64].cursor_blink_enabled = false
+    win.model.code[0u64].pane[0u64].min_contrast = 3.0
+    win.model.code[0u64].pane[0u64].mono_face = win.reg_face
+    win.model.code[0u64].pane[0u64].bold_face = win.bold_face
+    win.model.code[0u64].pane[0u64].italic_face = win.italic_face
+    win.model.code[0u64].pane[0u64].bold_italic_face = win.bold_italic_face
+    win.model.code[0u64].pane[0u64].set_metrics(metrics, next.font_size)
+    win.model.code[0u64].pane[0u64].handle_input(
+        ui.terminal.PaneInput.Resize { width_pt: area.w, height_pt: area.h },
+        now_ns,
+        mut actions,
+    )
+    win.model.code[0u64].pane[0u64].tick(now_ns.saturating_add(bt_RESIZE_FLUSH_NS), mut actions)
+    let cols: u64 = win.model.code[0u64].pane[0u64].term.size().cols
+    let drawn: CodeRender = code_render(win.model.code[0u64].diff[0u64], cols, next.colors)
+    win.model.code[0u64].pane[0u64].feed(drawn.bytes.view_of(), now_ns, mut actions)
+    let CodeRender { row_line, changes, lines, .. } = move drawn
+    let top: u64 = match anchor {
+        .Some(at) => if !same_rows {
+            code_anchor_top(win.model.code[0u64].diff[0u64], row_line.view_of(), lines, at)
+        } else if at.row < row_line.len() {
+            row_line[at.row].to_u64() + at.sub
+        } else {
+            0u64
+        },
+        .None => 0u64,
+    }
+    code_set_top(mut win.model.code[0u64].pane[0u64], top)
+    let shown: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    for i in 0u64..win.model.code[0u64].diff[0u64].rows.len() {
+        shown.push((win.model.code[0u64].diff[0u64].rows[i].old_no, win.model.code[0u64].diff[0u64].rows[i].new_no))
+    }
+    win.model.code[0u64].shown = move shown
+    win.model.code[0u64].row_line = move row_line
+    win.model.code[0u64].changes = move changes
+    win.model.code[0u64].drawn_path = move diff_path
+    win.model.code[0u64].drawn = .Some(next)
+}
+
+/// The change `dir` moves to from line `top`, when `at` is the one last jumped to.
+priv fn code_next_change(changes: [u32], at: Option<u64>, top: u64, dir: i64) -> Option<u64> {
+    if changes.len() == 0u64 {
+        return .None
+    }
+    if at is .Some(k) {
+        if dir > 0i64 {
+            return if k + 1u64 < changes.len() { .Some(k + 1u64) } else { .Some(k) }
+        }
+        return .Some(k.saturating_sub(1u64))
+    }
+    let mark: u64 = top + CODE_CHANGE_LEAD
+    if dir > 0i64 {
+        for k in 0u64..changes.len() {
+            if changes[k].to_u64() > mark { return .Some(k) }
+        }
+        .None
+    } else {
+        let found: Option<u64> = .None
+        for k in 0u64..changes.len() {
+            if changes[k].to_u64() < mark { found = .Some(k) }
+        }
+        found
+    }
+}
+
+// ---- keys and pointer ----
+
+/// What a plain key asks of the view.
+@derive(Copy, Eq)
+priv enum CodeKey { File(i64), Change(i64), Page(i64), Edit }
+
+/// Named keys come as `EV_KEY`, letters as `EV_TEXT`; a chord is never one of these.
+priv fn code_plain_key(ev: ui.engine.HostEvent, mods: vt.KeyMods) -> Option<CodeKey> {
+    if mods.ctrl || mods.alt || mods.super_key {
+        return .None
+    }
+    let repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+    if ev.kind == ui.engine.EV_KEY {
+        if ev.a == ui.engine.HOST_KEY_UP { return .Some(CodeKey.File(-1i64)) }
+        if ev.a == ui.engine.HOST_KEY_DOWN { return .Some(CodeKey.File(1i64)) }
+        if ev.a == ui.engine.HOST_KEY_PAGE_UP { return .Some(CodeKey.Page(-1i64)) }
+        if ev.a == ui.engine.HOST_KEY_PAGE_DOWN { return .Some(CodeKey.Page(1i64)) }
+        if ev.a == ui.engine.HOST_KEY_SPACE { return .Some(CodeKey.Page(if mods.shift { -1i64 } else { 1i64 })) }
+        if ev.a == ui.engine.HOST_KEY_ENTER && !repeat { return .Some(CodeKey.Edit) }
+    } else if ev.kind == ui.engine.EV_TEXT {
+        if ev.b == 106i32 { return .Some(CodeKey.File(1i64)) }
+        if ev.b == 107i32 { return .Some(CodeKey.File(-1i64)) }
+        if ev.b == 110i32 { return .Some(CodeKey.Change(1i64)) }
+        if ev.b == 112i32 { return .Some(CodeKey.Change(-1i64)) }
+        if ev.b == 101i32 && !repeat { return .Some(CodeKey.Edit) }
+    }
+    .None
+}
+
+/// Whether an event is the view's, not the tab bar's.
+priv fn code_takes(win: BtWin, ev: ui.engine.HostEvent) -> bool {
+    let bar_h: f32 = bt_chrome_bar_height(win.model)
+    if ev.kind == ui.engine.EV_DOWN {
+        return ev.b.to_f32() / 16.0 >= bar_h
+    }
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_UP {
+        return !win.bar_press_active && !win.last_ptr_in_bar && ev.b.to_f32() / 16.0 >= bar_h
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        return !win.has_ptr || win.pointer_y >= bar_h
+    }
+    ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT
+        || ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS
+}
+
+/// Gives one input to the diff pane. Nothing it would send to a shell goes anywhere: it has none.
+priv fn code_pane_input(mut win: BtWin, inp: ui.terminal.PaneInput, now_ns: u64) needs { ui.WindowHost } {
+    if win.model.code.len() == 0u64 || win.model.code[0u64].pane.len() == 0u64 {
+        return
+    }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    win.model.code[0u64].pane[0u64].handle_input(inp, now_ns, mut actions)
+    win.model.dirty = true
+    for act in move actions {
+        match move act {
+            .CopyText(text) => { let _ = win.sh.clipboard_write(text) }
+            _ => {}
+        }
+    }
+}
+
+priv fn code_translate(
+    mut win: BtWin,
+    ev: ui.engine.HostEvent,
+    local_x: f32,
+    local_y: f32,
+    ime_text: str,
+) -> Option<ui.terminal.PaneInput> {
+    if win.model.code.len() == 0u64 || win.model.code[0u64].pane.len() == 0u64 {
+        return .None
+    }
+    let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
+        overlay_open: !(win.model.code[0u64].pane[0u64].overlay is ui.terminal.Overlay.None),
+        has_selection: win.model.code[0u64].pane[0u64].selection is .Some(_),
+        platform: win.model.platform,
+    }
+    let metrics: ui.terminal.CellMetrics = win.model.code[0u64].pane[0u64].metrics
+    let size: vt.GridSize = win.model.code[0u64].pane[0u64].term.size()
+    ui.terminal.translate_host_event(ev, metrics, size, local_x, local_y, ctx, ime_text, mut win.tracker)
+}
+
+priv fn code_scroll_to(mut win: BtWin, top: u64) {
+    if win.model.code.len() > 0u64 && win.model.code[0u64].pane.len() > 0u64 {
+        code_set_top(mut win.model.code[0u64].pane[0u64], top)
+        win.model.dirty = true
+    }
+}
+
+priv fn code_ask_edit(mut c: CodeView) {
+    if c.selected < c.files.len() && c.editor is .None {
+        c.ask = .Some(code_view_line(c))
+    }
+}
+
+/// Carries out a key. Returns the toast to show, if it wants one.
+priv fn code_do(mut win: BtWin, key: CodeKey) -> Option<str> {
+    if win.model.code.len() == 0u64 {
+        return .None
+    }
+    let rows: u64 = code_layout_of(win.model).list_rows
+    let have_pane: bool = win.model.code[0u64].pane.len() > 0u64 && win.model.code[0u64].diff.len() > 0u64
+    match key {
+        .File(dir) => {
+            let at: u64 = win.model.code[0u64].selected
+            let next: u64 = if dir < 0i64 { at.saturating_sub(1u64) } else { at + 1u64 }
+            if code_select(mut win.model.code[0u64], next, rows) {
+                win.model.dirty = true
+            }
+        }
+        .Page(dir) => {
+            if have_pane {
+                let top: u64 = code_top(win.model.code[0u64].pane[0u64])
+                let step: u64 = std.num.max(win.model.code[0u64].pane[0u64].term.size().rows.saturating_sub(1u64), 1u64)
+                win.model.code[0u64].change_at = .None
+                code_scroll_to(mut win, if dir < 0i64 { top.saturating_sub(step) } else { top + step })
+            }
+        }
+        .Change(dir) => {
+            if have_pane {
+                let top: u64 = code_top(win.model.code[0u64].pane[0u64])
+                let found: Option<u64> = code_next_change(
+                    win.model.code[0u64].changes.view_of(),
+                    win.model.code[0u64].change_at,
+                    top,
+                    dir,
+                )
+                if found is .Some(k) {
+                    let line: u64 = win.model.code[0u64].changes[k].to_u64()
+                    win.model.code[0u64].change_at = .Some(k)
+                    code_scroll_to(mut win, line.saturating_sub(CODE_CHANGE_LEAD))
+                }
+            }
+        }
+        .Edit => code_ask_edit(mut win.model.code[0u64]),
+    }
+    .None
+}
+
+/// The list line under `(x, y)`, as a file index.
+priv fn code_file_at(c: CodeView, l: CodeLayout, x: f32, y: f32) -> Option<u64> {
+    if x >= l.list_w || y < l.top + CODE_LIST_PAD_PT {
+        return .None
+    }
+    let line: u64 = c.list_top + std.f32.floor((y - l.top - CODE_LIST_PAD_PT) / CODE_ROW_H_PT).to_u64()
+    if line < c.items.len() && line < c.list_top + l.list_rows && c.items[line].is_file {
+        .Some(c.items[line].file)
+    } else {
+        .None
+    }
+}
+
+/// One event the keymap did not take, for a window showing Code. Returns a toast to show.
+priv fn code_event(mut win: BtWin, ev: ui.engine.HostEvent, ime_text: str, now_ns: u64) -> Option<str> needs { ui.WindowHost } {
+    if win.model.code.len() == 0u64 {
+        return .None
+    }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_DOWN {
+        code_stir(mut win.model.code[0u64])
+    }
+    let l: CodeLayout = code_layout_of(win.model)
+    let finding: bool = win.model.code[0u64].pane.len() > 0u64
+        && !(win.model.code[0u64].pane[0u64].overlay is ui.terminal.Overlay.None)
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT {
+        if finding {
+            if code_translate(mut win, ev, 0.0, 0.0, ime_text) is .Some(inp) {
+                code_pane_input(mut win, inp, now_ns)
+            }
+            return .None
+        }
+        let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, win.model.platform)
+        if code_plain_key(ev, mods) is .Some(key) {
+            return code_do(mut win, key)
+        }
+        return .None
+    }
+    if ev.kind == ui.engine.EV_MODS || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_PREEDIT {
+        // Keeps the tracker's idea of the held keys right for the terminals.
+        bt_sync_tracker_mods(mut win.tracker, ev, win.model.platform)
+        return .None
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        let px: f32 = win.pointer_x
+        let py: f32 = win.pointer_y
+        if code_translate(mut win, ev, px - l.pane.x, py - l.pane.y, ime_text) is .Some(inp) {
+            if win.has_ptr && px < l.list_w {
+                if inp is .Scroll { delta_lines, .. } {
+                    let last: u64 = win.model.code[0u64].items.len().saturating_sub(l.list_rows)
+                    let top: u64 = win.model.code[0u64].list_top
+                    let next: u64 = if delta_lines > 0i64 {
+                        top.saturating_sub(delta_lines.to_u64())
+                    } else {
+                        top + delta_lines.unsigned_abs()
+                    }
+                    win.model.code[0u64].list_top = std.num.min(next, last)
+                    win.model.dirty = true
+                }
+            } else {
+                win.model.code[0u64].change_at = .None
+                code_pane_input(mut win, inp, now_ns)
+            }
+        }
+        return .None
+    }
+    let px: f32 = ev.a.to_f32() / 16.0
+    let py: f32 = ev.b.to_f32() / 16.0
+    win.has_ptr = true
+    win.pointer_x = px
+    win.pointer_y = py
+    let in_pane: bool = px >= l.pane.x && py >= l.pane.y
+    if ev.kind == ui.engine.EV_DOWN {
+        if px < l.list_w {
+            if !bt_is_left_button(ev.mods) {
+                return .None
+            }
+            if code_file_at(win.model.code[0u64], l, px, py) is .Some(file) {
+                let double: bool = win.model.code[0u64].click_file == file
+                    && now_ns.saturating_sub(win.model.code[0u64].click_ns) < CODE_DOUBLE_CLICK_NS
+                win.model.code[0u64].click_file = file
+                win.model.code[0u64].click_ns = now_ns
+                if code_select(mut win.model.code[0u64], file, l.list_rows) {
+                    win.model.dirty = true
+                }
+                if double {
+                    code_ask_edit(mut win.model.code[0u64])
+                }
+            }
+            return .None
+        }
+        if !in_pane {
+            return .None
+        }
+        win.model.code[0u64].pressing = true
+    }
+    let pressing: bool = win.model.code[0u64].pressing
+    if ev.kind == ui.engine.EV_UP {
+        win.model.code[0u64].pressing = false
+    }
+    if pressing || in_pane {
+        let local: ui.engine.HostEvent = bt_shift_ev_xy(ev, l.pane.x, l.pane.y)
+        if code_translate(mut win, local, px - l.pane.x, py - l.pane.y, ime_text) is .Some(inp) {
+            if ev.kind == ui.engine.EV_MOVE && !pressing {
+                // Hovering changes nothing worth a frame.
+                return .None
+            }
+            code_pane_input(mut win, inp, now_ns)
+        }
+    }
+    .None
+}
+
+// ---- switching ----
+
+priv fn code_toggle(mut win: BtWin) needs { ui.WindowHost } {
+    bt_clear_win_pointer_state(mut win)
+    win.model.code_open = !win.model.code_open
+    win.model.dirty = true
+    if win.model.code_open {
+        if win.model.code.len() == 0u64 {
+            win.model.code.push(CodeView {})
+        }
+        win.model.code[0u64].want_scan = true
+    } else {
+        if win.model.code.len() > 0u64 {
+            win.model.code[0u64].pressing = false
+        }
+        for i in 0u64..win.model.panes.len() {
+            win.model.panes[i].state.dirty = true
+        }
+    }
+}
+
+// ---- drawing ----
+
+priv fn code_kind_mark(pal: ChPalette, kind: CodeKind) -> (str, ui.Color) {
+    match kind {
+        .Modified => ("M", ch_tone(pal, 0xE2C08D, 0x8A5A00)),
+        .Added => ("A", ch_tone(pal, 0x73C991, 0x1A7F37)),
+        .Deleted => ("D", ch_tone(pal, 0xF85149, 0xB3261E)),
+        .Untracked => ("U", ch_tone(pal, 0x6CB6FF, 0x0B5CAD)),
+        .Conflict => ("!", ch_tone(pal, 0xFF7B72, 0xC41E3A)),
+        .TypeChanged => ("T", ch_tone(pal, 0xC39AF0, 0x6639BA)),
+    }
+}
+
+priv fn code_counts(f: CodeFile) -> (str, str) {
+    if !f.counted {
+        ("", "")
+    } else {
+        (if f.added > 0u32 { "+${f.added}" } else { "" }, if f.removed > 0u32 { "−${f.removed}" } else { "" })
+    }
+}
+
+priv fn code_label(mut v: ui.View<BtMsg>, key: str, text: str, color: ui.Color, size: f32, face: u8) {
+    v.text(key, text, ch_text_style(mut v, color, size, face))
+}
+
+// ---- long paths ----
+
+/// How a path fits in `room` points: the folder, ending in `/`, and the name. The name stays whole
+/// while it can; whole folders go from the left behind a `…`, then all of them, and only then is the
+/// name cut in the middle, keeping more of its end. `width` measures a piece of text.
+priv fn code_fit_path(path: str, room: f32, width: |str| -> f32) -> (str, str) {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    if parts.len() == 0u64 {
+        return ("", path.clone())
+    }
+    // A nested repository keeps its last folder as the name.
+    let last: u64 = parts.len() - 1u64
+    let name: str = if path.ends_with("/") { "${parts[last]}/" } else { parts[last].clone() }
+    let lead: str = if path.starts_with("/") { "/" } else { "" }
+    // Every folder is measured at once, so they are all known by the next pass.
+    let folders: Vec<f32> = []
+    for i in 0u64..last {
+        folders.push(width("${parts[i]}/"))
+    }
+    let more: str = "…/"
+    let more_w: f32 = width(more)
+    let name_w: f32 = width(name)
+    for drop in 0u64..parts.len() {
+        let need: f32 = name_w + (if drop == 0u64 { width(lead) } else { more_w })
+        for i in drop..last {
+            need += folders[i]
+        }
+        if need <= room && (drop == 0u64 || last > 0u64) {
+            let folder: str = if drop == 0u64 { lead.clone() } else { more.clone() }
+            for i in drop..last {
+                folder.push("${parts[i]}/")
+            }
+            return (folder, name.clone())
+        }
+    }
+    if name_w <= room {
+        return ("", name.clone())
+    }
+    ("", code_cut_name(name, room, width))
+}
+
+/// `name` with its middle replaced by `…`: two thirds of the room to its end, the rest to its start.
+priv fn code_cut_name(name: str, room: f32, width: |str| -> f32) -> str {
+    let chars: Vec<str> = []
+    let wide: Vec<f32> = []
+    for c in name.chars() {
+        let one: str = std.text.from_scalar(c)
+        wide.push(width(one))
+        chars.push(one)
+    }
+    let space: f32 = room - width("…")
+    let n: u64 = chars.len()
+    let from: u64 = n
+    let used: f32 = 0.0
+    while from > 0u64 && used + wide[from - 1u64] <= space * 0.66 {
+        from -= 1u64
+        used += wide[from]
+    }
+    let to: u64 = 0u64
+    while to < from && used + wide[to] <= space {
+        used += wide[to]
+        to += 1u64
+    }
+    // What the start did not need goes back to the end.
+    while from > to && used + wide[from - 1u64] <= space {
+        from -= 1u64
+        used += wide[from]
+    }
+    let out: str = ""
+    for i in 0u64..to {
+        out.push(chars[i])
+    }
+    out.push("…")
+    for i in from..n {
+        out.push(chars[i])
+    }
+    out
+}
+
+/// [[code_fit_path]] with the widths the text is drawn with.
+priv fn code_path_parts(mut v: ui.View<BtMsg>, label: str, room: f32, size: f32, face: u8) -> (str, str) {
+    let font: ui.Font = ui.Font.sized(size, face)
+    let clean: str = dm_sanitize_line_bounded(label, 4096u64, true)
+    code_fit_path(clean, std.f32.max(0.0, room), |s: str| -> f32 { v.measure_text(s, font) })
+}
+
+/// The folder muted, the name in `ink`, with nothing between them.
+priv fn code_draw_path(mut v: ui.View<BtMsg>, pal: ChPalette, folder: str, name: str, ink: ui.Color, size: f32, face: u8, grow: bool) {
+    let style: ui.StyleId = v.style(ui.Style { clip_children: true })
+    v.row("path", ui.Box { w: if grow { .Fill } else { .Hug }, h: .Hug, gap: 0.0, align: .Center, style }) { mut v =>
+        if !folder.is_empty() {
+            code_label(mut v, "folder", folder, ch_muted(pal), size, face)
+        }
+        code_label(mut v, "name", name, ink, size, face)
+    }
+}
+
+/// What a text takes of a row, the gap before it included; nothing when there is none to draw.
+priv fn code_room_of(mut v: ui.View<BtMsg>, text: str, size: f32, face: u8, gap: f32) -> f32 {
+    if text.is_empty() { 0.0 } else { v.measure_text(text, ui.Font.sized(size, face)) + gap }
+}
+
+priv fn code_draw_list(c: CodeView, pal: ChPalette, l: CodeLayout, ground: ui.Color, mut v: ui.View<BtMsg>) {
+    let style: ui.StyleId = v.style(ui.Style { bg: .Some(ground), clip_children: true })
+    v.col("code_list", ui.Box {
+        w: .Fixed { pt: l.list_w }, h: .Fill, gap: 0.0,
+        pad: ui.Insets.all(CODE_LIST_PAD_PT), style,
+    }) { mut v =>
+        // Only the lines in sight are made, however long the list is.
+        let end: u64 = std.num.min(c.items.len(), c.list_top + l.list_rows)
+        for i in c.list_top..end {
+            let is_file: bool = c.items[i].is_file
+            let selected: bool = is_file && c.items[i].file == c.selected
+            let bg: ui.Color = if selected { filled(pal, ch_bg(pal, 1.0), FILL_ON) } else { ui.Color.clear() }
+            let row: ui.StyleId = v.style(ui.Style { bg: .Some(bg), radius: 6.0, clip_children: true })
+            v.row("code_item$i", ui.Box {
+                h: .Fixed { pt: CODE_ROW_H_PT }, gap: 6.0, align: .Center,
+                pad: ui.Insets.xy(6.0, 0.0), style: row,
+            }) { mut v =>
+                if !is_file {
+                    code_label(mut v, "title", c.items[i].title, ch_muted(pal), 11.5, ui.FACE_SEMIBOLD)
+                } else {
+                    let at: u64 = c.items[i].file
+                    let (mark, ink) = code_kind_mark(pal, c.files[at].kind)
+                    v.text_box("mark", mark, .Fixed { pt: 12.0 }, .Hug, ch_text_style(mut v, ink, 12.0, ui.FACE_SEMIBOLD))
+                    let (plus, minus) = code_counts(c.files[at])
+                    let dot: str = if c.files[at].staged { "●" } else { " " }
+                    // The list's and the row's padding, the mark, the gap after it, and two points to spare.
+                    let room: f32 = l.list_w - CODE_LIST_PAD_PT * 2.0 - 12.0 - 12.0 - 6.0 - 2.0
+                        - code_room_of(mut v, plus, 11.0, ui.FACE_REGULAR, 6.0)
+                        - code_room_of(mut v, minus, 11.0, ui.FACE_REGULAR, 6.0)
+                        - code_room_of(mut v, dot, 9.0, ui.FACE_REGULAR, 6.0)
+                    let (folder, name) = code_path_parts(mut v, c.files[at].label, room, 12.5, ui.FACE_REGULAR)
+                    code_draw_path(mut v, pal, folder, name, if selected { ch_ink(pal) } else { ch_quiet(pal) }, 12.5, ui.FACE_REGULAR, true)
+                    if !plus.is_empty() {
+                        code_label(mut v, "plus", plus, code_kind_mark(pal, CodeKind.Added).1, 11.0, ui.FACE_REGULAR)
+                    }
+                    if !minus.is_empty() {
+                        code_label(mut v, "minus", minus, code_kind_mark(pal, CodeKind.Deleted).1, 11.0, ui.FACE_REGULAR)
+                    }
+                    code_label(mut v, "staged", dot, ch_accent(pal, 1.0), 9.0, ui.FACE_REGULAR)
+                }
+            }
+        }
+    }
+}
+
+priv fn code_draw_header(c: CodeView, pal: ChPalette, l: CodeLayout, ground: ui.Color, mut v: ui.View<BtMsg>) {
+    let style: ui.StyleId = v.style(ui.Style { bg: .Some(ground), clip_children: true })
+    v.row("code_header", ui.Box {
+        h: .Fixed { pt: CODE_HEADER_H_PT }, gap: 10.0, align: .Center,
+        pad: ui.Insets.xy(12.0, 0.0), style,
+    }) { mut v =>
+        let place: str = if l.list_w <= 0.0 { "${c.selected + 1u64}/${c.files.len()}" } else { "" }
+        if !place.is_empty() {
+            code_label(mut v, "place", place, ch_muted(pal), 12.0, ui.FACE_REGULAR)
+        }
+        let branch: str = ch_sanitize_long_middle(c.branch, 28u64)
+        // Both paddings, the gaps around the spacer, the branch, and two points to spare.
+        let room: f32 = l.pane.w - 24.0 - 20.0 - 2.0 - code_room_of(mut v, branch, 12.0, ui.FACE_REGULAR, 0.0)
+            - code_room_of(mut v, place, 12.0, ui.FACE_REGULAR, 10.0)
+        if c.editor is .Some(run) {
+            room -= code_room_of(mut v, "editing", 12.0, ui.FACE_REGULAR, 10.0)
+            let (folder, name) = code_path_parts(mut v, run.label, room, 13.0, ui.FACE_SEMIBOLD)
+            code_draw_path(mut v, pal, folder, name, ch_ink(pal), 13.0, ui.FACE_SEMIBOLD, false)
+            code_label(mut v, "editing", "editing", ch_accent(pal, 1.0), 12.0, ui.FACE_REGULAR)
+        } else if c.selected < c.files.len() {
+            let (mark, ink) = code_kind_mark(pal, c.files[c.selected].kind)
+            code_label(mut v, "mark", mark, ink, 12.0, ui.FACE_SEMIBOLD)
+            let (plus, minus) = code_counts(c.files[c.selected])
+            let state: str = if l.pane.w < 420.0 {
+                ""
+            } else if c.files[c.selected].staged && c.files[c.selected].unstaged {
+                "partly staged"
+            } else if c.files[c.selected].staged {
+                "staged"
+            } else {
+                ""
+            }
+            room -= code_room_of(mut v, mark, 12.0, ui.FACE_SEMIBOLD, 10.0)
+                + code_room_of(mut v, plus, 12.0, ui.FACE_REGULAR, 10.0)
+                + code_room_of(mut v, minus, 12.0, ui.FACE_REGULAR, 10.0)
+                + code_room_of(mut v, state, 12.0, ui.FACE_REGULAR, 10.0)
+            let (folder, name) = code_path_parts(mut v, c.files[c.selected].label, room, 13.0, ui.FACE_SEMIBOLD)
+            code_draw_path(mut v, pal, folder, name, ch_ink(pal), 13.0, ui.FACE_SEMIBOLD, false)
+            if !plus.is_empty() {
+                code_label(mut v, "plus", plus, code_kind_mark(pal, CodeKind.Added).1, 12.0, ui.FACE_REGULAR)
+            }
+            if !minus.is_empty() {
+                code_label(mut v, "minus", minus, code_kind_mark(pal, CodeKind.Deleted).1, 12.0, ui.FACE_REGULAR)
+            }
+            if !state.is_empty() {
+                code_label(mut v, "state", state, ch_muted(pal), 12.0, ui.FACE_REGULAR)
+            }
+        }
+        v.rect("gap", ui.Box { w: .Fill })
+        v.decorative()
+        code_label(mut v, "branch", branch, ch_muted(pal), 12.0, ui.FACE_REGULAR)
+    }
+}
+
+/// The heading and the detail of a view with no diff to show.
+priv fn code_empty_text(c: CodeView) -> (str, str) {
+    match c.phase {
+        .Reading => ("Reading…", ""),
+        .NoRepository => ("No repository here", c.cwd.clone()),
+        .Failed(why) => ("Could not read the repository", why.clone()),
+        .Ready => if c.files.len() == 0u64 { ("Nothing changed", c.branch.clone()) } else { ("Reading…", "") },
+    }
+}
+
+priv fn code_draw_empty(c: CodeView, pal: ChPalette, ground: ui.Color, mut v: ui.View<BtMsg>) {
+    let style: ui.StyleId = v.style(ui.Style { bg: .Some(ground), clip_children: true })
+    let (title, detail) = code_empty_text(c)
+    v.col("code_empty", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, style }) { mut v =>
+        code_label(mut v, "title", title, ch_quiet(pal), 14.0, ui.FACE_SEMIBOLD)
+        if !detail.is_empty() {
+            code_label(mut v, "detail", ch_sanitize_long_middle(detail, 72u64), ch_muted(pal), 12.0, ui.FACE_REGULAR)
+        }
+    }
+}
+
+priv fn code_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let l: CodeLayout = code_layout_of(m)
+    let ground: ui.Color = ch_bg(pal, if pal.translucent { bt_effective_bg_alpha(m.cfg) } else { 1.0 })
+    if m.code.len() == 0u64 {
+        return
+    }
+    let editor: Option<u64> = match code_editor_pane(m) {
+        .Some(id) => bt_find_pane_idx(m.panes.view_of(), id),
+        .None => .None,
+    }
+    if m.code[0u64].files.len() == 0u64 && editor is .None {
+        code_draw_empty(m.code[0u64], pal, ground, mut v)
+        return
+    }
+    v.row("code", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        if l.list_w > 0.0 {
+            code_draw_list(m.code[0u64], pal, l, ground, mut v)
+            v.rect("code_split", ui.Box { w: .Fixed { pt: BT_DIVIDER_PT }, h: .Fill, style: v.style(ui.Style { bg: .Some(divider_color(pal)) }) })
+            v.decorative()
+        }
+        v.col("code_side", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            code_draw_header(m.code[0u64], pal, l, ground, mut v)
+            v.rect("code_rule", ui.Box { h: .Fixed { pt: BT_DIVIDER_PT }, style: v.style(ui.Style { bg: .Some(divider_color(pal)) }) })
+            v.decorative()
+            if editor is .Some(pi) {
+                v.col("code_editor", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    ui.terminal.view_pane(m.panes[pi].state, mut v)
+                }
+            } else if m.code[0u64].diff.len() > 0u64 && m.code[0u64].pane.len() > 0u64 {
+                v.col("code_diff", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    ui.terminal.view_pane(m.code[0u64].pane[0u64], mut v)
+                }
+            } else {
+                code_draw_empty(m.code[0u64], pal, ground, mut v)
+            }
+        }
+    }
+}
+
+priv fn code_pane_dirty(m: BtWinModel) -> bool {
+    m.code.len() > 0u64 && m.code[0u64].editor is .None && m.code[0u64].pane.len() > 0u64 && m.code[0u64].pane[0u64].dirty
+}

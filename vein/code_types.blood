@@ -1,0 +1,46 @@
+/// The Code view's contract between reading Git (`code_git.blood`, `code_rows.blood`) and drawing
+/// it. The data side knows nothing about colours or width (docs/M4-CODE.md).
+namespace vein
+
+@derive(Copy, Eq, Show)
+priv enum CodeKind { Modified, Added, Deleted, Untracked, Conflict, TypeChanged }
+
+priv struct CodeFile {
+    path: str,            // relative to the root, for opening
+    label: str,           // the same made safe to show
+    kind: CodeKind,
+    staged: bool,
+    unstaged: bool,
+    added: u32,
+    removed: u32,
+    counted: bool,        // false: counts unknown (binary, too large, or not read yet)
+}
+
+priv struct CodeSnapshot {
+    root: str,
+    branch: str,          // branch name, or a short commit when detached; safe to show
+    files: Vec<CodeFile>, // conflicts, changed, untracked; by path in each
+    more: u64,            // files beyond the limit
+    took_ns: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv enum CodeRowKind { Hunk, Context, Added, Removed, Note }
+
+priv struct CodeRow {
+    kind: CodeRowKind,
+    old_no: u32,          // 0: none
+    new_no: u32,          // 0: none
+    text: str,            // already safe, without a newline
+    span_from: u32,       // `spans[span_from..span_to]` of the diff colour this row
+    span_to: u32,         // each span holds byte offsets in `text`
+}
+
+priv struct CodeDiff {
+    path: str,
+    rows: Vec<CodeRow>,
+    spans: Vec<syntax.Span>,
+}
+
+@derive(Eq, Show)
+priv enum CodeError { NoRepository, Failed(str) }

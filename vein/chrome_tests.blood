@@ -14,6 +14,26 @@ priv fn cht_model() -> BtWinModel {
     }
 }
 
+test "Settings lists the Code view chord and warns only when the global shortcut takes it" {
+    let m = cht_model()
+    m.platform = .Other
+    m.palette_entries = km_palette_entries_for(.Other, km_default(.Other))
+    m.overlay = .Settings { tab: .Keybindings }
+    let (_, listed) = cht_render_a11y(m)
+    assert listed.contains("Ctrl+;")
+    let presets = bt_hotkey_presets(.Other)
+    for i in 0..presets.len() {
+        m.cfg.quick_terminal_hotkey = presets[i].clone()
+        assert !ch_hotkey_hides_code_view(m)
+    }
+    m.cfg.quick_terminal_hotkey = "ctrl+;"
+    assert ch_hotkey_hides_code_view(m)
+    let moved = km_build(.Other, [BtKeybind { chord: "ctrl+grave", action: "toggle_code_view" }, BtKeybind { chord: "ctrl+;", action: "unbind" }])
+    m.palette_entries = km_palette_entries_for(.Other, moved)
+    m.cfg.quick_terminal_hotkey = "ctrl+grave"
+    assert ch_hotkey_hides_code_view(m)
+}
+
 priv fn cht_pane(id: PaneId) -> BtPaneEntry {
     BtPaneEntry {
         id, mux_id: ly_pane_raw(id), state: ui.terminal.PaneState.new(2, 2, .Dark),

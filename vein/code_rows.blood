@@ -1,0 +1,229 @@
+/// One file's diff, `HEAD` against the working tree, as rows the view can draw.
+namespace vein
+
+priv const CODE_COLOUR_MAX: u64 = 2_097_152u64
+priv const CODE_PLAIN_MAX: u64 = 8_388_608u64
+priv const CODE_BINARY_PROBE: u64 = 8_192u64
+priv const CODE_ROWS_MAX: u64 = 20_000u64
+priv const CODE_CONTEXT: u64 = 3u64
+
+priv fn code_diff(root: str, file: CodeFile) -> Result<CodeDiff, CodeError> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        .Ok(code_diff_repo(root, file)?)
+    } catch {
+        git.Error.NotARepo => .Err(.NoRepository),
+        std.sys.IoError { path, .. } => .Err(code_failed("could not read ${path}")),
+        other => .Err(code_failed("${other}")),
+    }
+}
+
+priv fn code_diff_repo(root: str, file: CodeFile) -> CodeDiff
+    needs { std.sys.Fs, std.os.Libc } fails { git.Error, std.sys.IoError }
+{
+    let out: CodeDiff = CodeDiff { path: file.path.clone(), rows: [], spans: [] }
+    if file.path.ends_with("/") {
+        code_note(mut out, "nested repository: open a terminal inside it to see its changes")
+        return out
+    }
+    let repo: git.Repo = git.discover(root)?
+    let store: git.object.Store = git.object.Store.open(repo)?
+    let tree: Option<git.Oid> = code_head_tree(repo, mut store)?
+    if file.path.contains("\u{fffd}") && code_odd_name(code_index(repo)?, file.path) {
+        code_note(mut out, "the name is not valid UTF-8: Vein cannot show this file")
+        return out
+    }
+    let (old, new) = code_sides(repo.root, mut store, tree, file, CODE_PLAIN_MAX)
+    if new.mode != CODE_MODE_SUBMODULE {
+        code_rows(mut out, old, new)
+        return out
+    }
+    match code_sub_dirty(std.path.join(repo.root, file.path), walk.Ignore.empty()) {
+        .Some((tracked, untracked)) => {
+            if tracked {
+                // As `git diff` writes it; untracked files alone do not make it dirty.
+                let at: str = std.text.from_utf8_lossy(new.data.view_of()).trim()
+                code_rows(mut out, old, code_text_blob(CODE_MODE_SUBMODULE, "${at}-dirty\n"))
+            } else if untracked && std.bytes.eq(old.data.view_of(), new.data.view_of()) {
+                code_note(mut out, "submodule with untracked files; its commit is unchanged")
+            } else {
+                code_rows(mut out, old, new)
+            }
+        }
+        .None => {
+            code_rows(mut out, old, new)
+            code_note(mut out, "could not read the submodule's own status")
+        }
+    }
+    out
+}
+
+/// Both sides as `git diff HEAD` sees them: an untracked file has no old side (even when `HEAD`
+/// still has that path, after `git rm --cached`), a deleted one no new side.
+priv fn code_sides(
+    root: str, mut store: git.object.Store, tree: Option<git.Oid>, file: CodeFile, max: u64,
+) -> (CodeBlob, CodeBlob) needs { std.sys.Fs, std.os.Libc } {
+    let old: CodeBlob = if file.kind is .Untracked {
+        CodeBlob {}
+    } else {
+        code_read_head(mut store, tree, file.path, max)
+    }
+    let new: CodeBlob = if file.kind is .Deleted { CodeBlob {} } else { code_read_disk(root, file.path, max) }
+    (old, new)
+}
+
+priv fn code_is_binary(data: [u8]) -> bool {
+    let probe: u64 = std.num.min<u64>(data.len, CODE_BINARY_PROBE)
+    std.bytes.find_byte(data, 0u64, probe, 0u8) < probe
+}
+
+/// Whether both sides were read and are text, so their lines can be compared.
+priv fn code_comparable(old: CodeBlob, new: CodeBlob) -> bool {
+    old.problem.is_empty() && new.problem.is_empty() && !old.large && !new.large
+        && !code_is_binary(old.data.view_of()) && !code_is_binary(new.data.view_of())
+}
+
+priv fn code_note(mut out: CodeDiff, text: str) {
+    let at: u32 = out.spans.len().to_u32()
+    out.rows.push(CodeRow { kind: .Note, old_no: 0u32, new_no: 0u32, text: text.clone(), span_from: at, span_to: at })
+}
+
+priv fn code_rows(mut out: CodeDiff, old: CodeBlob, new: CodeBlob) {
+    if !old.problem.is_empty() { code_note(mut out, old.problem) }
+    if !new.problem.is_empty() { code_note(mut out, new.problem) }
+    if !old.problem.is_empty() || !new.problem.is_empty() { return }
+    if old.mode != 0u32 && new.mode != 0u32 && old.mode != new.mode {
+        let was: str = git.diff.format_octal_mode(old.mode)
+        let now: str = git.diff.format_octal_mode(new.mode)
+        code_note(mut out, "mode ${was} -> ${now}")
+    }
+    if old.mode == CODE_MODE_LINK || new.mode == CODE_MODE_LINK {
+        code_note(mut out, "symbolic link: the text below is its target")
+    }
+    let sizes: str = "old ${old.size} bytes, new ${new.size} bytes"
+    if old.large || new.large {
+        code_note(mut out, "too large to diff: ${sizes}")
+    } else if code_is_binary(old.data.view_of()) || code_is_binary(new.data.view_of()) {
+        code_note(mut out, "binary file: ${sizes}")
+    } else if std.bytes.eq(old.data.view_of(), new.data.view_of()) {
+        if old.mode == 0u32 && new.mode != 0u32 {
+            code_note(mut out, "new empty file")
+        } else if old.mode != 0u32 && new.mode == 0u32 {
+            code_note(mut out, "deleted empty file")
+        } else {
+            code_note(mut out, "no change in content against HEAD")
+        }
+    } else {
+        code_hunks(mut out, old.data.view_of(), new.data.view_of())
+    }
+}
+
+/// One side of the diff being walked: where its lines start and how far the lexer has read.
+priv struct CodeSide {
+    starts: Vec<u64>,
+    lexer: syntax.Lexer,
+    lexed: u64 = 0u64,
+    crlf: bool = false,   // drop the CR of each CRLF ending
+    spans: Vec<syntax.Span> = [],
+}
+
+/// Whether every line that has an ending ends in CRLF.
+priv fn code_all_crlf(data: [u8]) -> bool {
+    let at: u64 = std.bytes.find_byte(data, 0u64, data.len, '\n')
+    while at < data.len {
+        if at == 0u64 || data[at - 1u64] != '\r' { return false }
+        at = std.bytes.find_byte(data, at + 1u64, data.len, '\n')
+    }
+    true
+}
+
+priv fn code_side(data: [u8], language: str, crlf: bool) -> CodeSide {
+    let starts: Vec<u64> = []
+    let at: u64 = 0u64
+    while at < data.len {
+        starts.push(at)
+        at = std.bytes.find_byte(data, at, data.len, '\n') + 1u64
+    }
+    CodeSide { starts: starts, lexer: syntax.start(language), crlf: crlf }
+}
+
+/// Line `i` (from 0) without its newline, or without its CRLF when both sides use only that.
+priv fn code_line(side: CodeSide, data: [u8], i: u64) -> str {
+    let from: u64 = side.starts[i]
+    let to: u64 = std.bytes.find_byte(data, from, data.len, '\n')
+    if side.crlf && to < data.len && to > from && data[to - 1u64] == '\r' { to -= 1u64 }
+    std.text.from_utf8_lossy(data[from..to])
+}
+
+/// The language name `syntax.start` knows for a file.
+priv fn code_language(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    let name: str = parts[parts.len() - 1u64].clone()
+    for shell in [".bashrc", ".bash_profile", ".profile", ".zshrc", ".zshenv", "PKGBUILD"] {
+        if name == shell { return "sh" }
+    }
+    let ext: Vec<str> = name.split(".")
+    if ext.len() < 2u64 { "" } else { ext[ext.len() - 1u64].clone() }
+}
+
+/// Adds line `i` of `side` as a row. The lexer carries state across lines, so it reads every line
+/// up to `i`, whether shown or not. Rows of one side must be asked for in order.
+priv fn code_add_line(
+    mut out: CodeDiff, mut side: CodeSide, data: [u8], i: u64, colour: bool,
+    kind: CodeRowKind, old_no: u32, new_no: u32,
+) {
+    if colour {
+        while side.lexed <= i {
+            let line: str = code_line(side, data, side.lexed)
+            syntax.lex_line(mut side.lexer, line, mut side.spans)
+            side.lexed += 1u64
+        }
+    }
+    let raw: str = code_line(side, data, i)
+    let from: u32 = out.spans.len().to_u32()
+    let text: str = code_safe(raw, side.spans.view_of(), mut out.spans)
+    out.rows.push(CodeRow { kind: kind, old_no: old_no, new_no: new_no, text: text, span_from: from, span_to: out.spans.len().to_u32() })
+    if i + 1u64 == side.starts.len() && data[data.len - 1u64] != '\n' {
+        code_note(mut out, "No newline at end of file")
+    }
+}
+
+priv fn code_range(start: u64, count: u64) -> str {
+    if count == 1u64 { "${start}" } else { "${start},${count}" }
+}
+
+priv fn code_hunks(mut out: CodeDiff, old: [u8], new: [u8]) {
+    let colour: bool = old.len <= CODE_COLOUR_MAX && new.len <= CODE_COLOUR_MAX
+    let language: str = code_language(out.path)
+    // A line ending that is the same everywhere is noise; a changed or mixed one stays visible.
+    let crlf: bool = code_all_crlf(old) && code_all_crlf(new)
+    let a: CodeSide = code_side(old, language, crlf)
+    let b: CodeSide = code_side(new, language, crlf)
+    let edits: Vec<diff.Edit> = diff.diff_lines(old, new)
+    for hunk in diff.group_hunks(edits.view_of(), CODE_CONTEXT) {
+        let was: str = code_range(hunk.a_start, hunk.a_count)
+        let now: str = code_range(hunk.b_start, hunk.b_count)
+        if code_full(mut out) { return }
+        code_note(mut out, "@@ -${was} +${now} @@")
+        out.rows[out.rows.len() - 1u64].kind = .Hunk
+        for edit in hunk.edits {
+            let n: u64 = if edit.op is .Insert { edit.b_len } else { edit.a_len }
+            for k in 0u64..n {
+                if code_full(mut out) { return }
+                let old_no: u32 = (edit.a_start + k + 1u64).to_u32()
+                let new_no: u32 = (edit.b_start + k + 1u64).to_u32()
+                match edit.op {
+                    .Equal => code_add_line(mut out, mut b, new, edit.b_start + k, colour, .Context, old_no, new_no),
+                    .Delete => code_add_line(mut out, mut a, old, edit.a_start + k, colour, .Removed, old_no, 0u32),
+                    .Insert => code_add_line(mut out, mut b, new, edit.b_start + k, colour, .Added, 0u32, new_no),
+                }
+            }
+        }
+    }
+}
+
+/// Once the row limit is reached, says so (once) and stops the diff.
+priv fn code_full(mut out: CodeDiff) -> bool {
+    if out.rows.len() < CODE_ROWS_MAX { return false }
+    code_note(mut out, "the diff is cut here: it is over 20,000 rows")
+    true
+}

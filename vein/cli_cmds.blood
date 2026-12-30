@@ -240,6 +240,7 @@ priv fn bt_action_name(action: BtAction) -> Option<str> {
         .ClearScrollback => BtAction.ClearScrollback,
         .SendText(_) => BtAction.SendText(0u64),
         .NextAgent => BtAction.NextAgent,
+        .ToggleCodeView => BtAction.ToggleCodeView,
         .FocusAgent(_) => BtAction.Unbound,
     }
     match cli_lookup_action_idx(canonical) {

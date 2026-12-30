@@ -9,11 +9,14 @@ A GPU terminal for people who run coding agents all day. Written in [Blood](http
 ## What it does
 
 - **Shows what each agent is doing.** A pane running Claude Code is marked working, needs you, done or failed. `Ctrl+Shift+A` jumps to the next one that needs you, and you can get a desktop notification. It uses real hook events and never edits your Claude settings. Other agents can send the [same events](docs/AGENT-EVENTS.md).
+- **Shows the code your agents change.** `Ctrl+;` switches the window between your terminals and the changed files of the current Git repository, with a syntax-coloured diff that updates while an agent works. `Enter` opens the file in `$VISUAL`, `$EDITOR` or Neovim, in the diff's place. The view itself only reads the repository and never runs its hooks or filters.
 - **Prints text fast.** See the numbers below.
 - **Tabs, splits, search and a command palette**, without tmux.
 - **Settings you can click:** themes, any installed monospace font with its size and weight, and opacity. They are saved to a small TOML file that reloads when it changes.
 - **CJK, colour emoji and Nerd Font icons** work without setup when the fonts are installed.
 - **Optional background mode** (`vein --server`) that opens windows almost three times as fast.
+
+![The code view: changed files on the left, the diff on the right](docs/screenshots/m4-code.png)
 
 ![Text settings: font family, size, weight and spacing](docs/screenshots/settings-text.png)
 
@@ -188,6 +191,7 @@ cd ~/.local/wgpu-native/lib && cp libwgpu_native.so.stock new.so && mv new.so li
 
 ## Use
 
+- `Ctrl+;` opens the code view. There, `j`/`k` choose a file, `n`/`p` jump between changes, `Enter` edits and `Ctrl+Shift+F` searches.
 - `Ctrl+Shift+T` opens a tab, `Ctrl+Shift+O` splits right, `Ctrl+Shift+E` splits down and `Ctrl+Shift+F` searches. The palette and Settings > Shortcuts list the rest.
 - The config file is `~/.config/vein/config.toml`. Most options can also be changed in the settings window.
 - `vein --server` starts background mode and `vein --server-stop` ends it, along with its windows.

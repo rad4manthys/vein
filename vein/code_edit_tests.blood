@@ -1,0 +1,289 @@
+/// The editor in the Code view: the command it is started with, what may be opened and at which line,
+/// and a real run of a small `sh` script as the editor. No editor of the user's is ever started.
+namespace vein
+
+/// What `/bin/sh` prints when run with `argv`.
+priv fn cedt_sh(argv: [str]) -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        std.text.from_utf8_lossy(std.sys.Process.run_status(cmd)?.stdout)
+    } catch {
+        std.sys.IoError { .. } => "did not run",
+    }
+}
+
+test "the file reaches the editor as one argument, whatever its name" {
+    provide { std.sys.Host } {
+        for file in ["/r/a b.rs", "/r/it's \"q\".rs", "/r/$(echo no).rs", "/r/`id`;x", "/r/two\nlines", "/r/-rf", "/r/*"] {
+            // A command with arguments of its own, in quotes, standing in for `VISUAL`.
+            let argv = code_editor_argv("printf '<%s>' 'a b'", 7u32, file)
+            assert cedt_sh(argv.view_of()) == "<a b><${file}>"
+        }
+    }
+}
+
+test "+LINE goes only to editors known to take it" {
+    for (command, line, plus) in [
+        ("vim", 3u32, "+3"),
+        ("/usr/bin/nvim -u NONE", 12u32, "+12"),
+        ("'/opt/my tools/nano'", 4u32, "+4"),
+        ("emacsclient -t", 1u32, "+1"),
+        ("vim", 0u32, ""),
+        ("code --wait", 3u32, ""),
+        ("FOO=1 vim", 3u32, ""),
+        ("vimdiff", 3u32, ""),
+    ] {
+        let argv = code_editor_argv(command, line, "/r/f")
+        assert argv[0u64] == "-c" && argv[2u64] == command && argv[argv.len() - 1u64] == "/r/f"
+        assert argv.len() == (if plus.is_empty() { 4u64 } else { 5u64 })
+        assert plus.is_empty() || argv[3u64] == plus
+    }
+}
+
+test "VISUAL, then EDITOR, then the first editor in an absolute PATH entry" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-edit")?
+        let dir: str = tmp.path()
+        defer tmp.close()?
+        assert codet_sh(dir, "mkdir one two; for f in one/vim two/nvim two/vi; do : > $$f; chmod +x $$f; done; : > one/nvim")
+        let one: str = "${dir}/one"
+        let two: str = "${dir}/two"
+        for (visual, editor, path, want) in [
+            ("emacs -nw", "vim", "", "emacs -nw"),
+            ("  ", "kak", "", "kak"),
+            // `one/nvim` is not executable; a name is looked for in every entry before the next.
+            ("", "", "${one}:${two}", "'${two}/nvim'"),
+            ("", "", "::.:rel:${one}", "'${one}/vim'"),
+        ] {
+            match code_editor_command(visual, editor, path, 0u32, "/r/f") {
+                .Ok((argv, _)) => assert argv[2u64] == want,
+                .Err(why) => { dbg(why); assert false }
+            }
+        }
+        assert code_editor_command("", "", "one:two:.::", 0u32, "/r/f") is .Err(_)
+        // A repository's own `nvim` is neither picked nor found by the editor's shell.
+        assert codet_sh(dir, "mkdir repo; : > repo/nvim; chmod +x repo/nvim")
+        if code_editor_command("", "", ".::/usr/bin", 0u32, "${dir}/repo/f") is .Ok((argv, _)) {
+            assert argv[2u64].starts_with("'/usr/bin/")
+        }
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "command -v nvim || true")
+        cmd.cwd = "${dir}/repo"
+        cmd.env = .Some(["PATH=${code_abs_path(".::/usr/bin")}"])
+        let found: str = std.text.from_utf8_lossy(std.sys.Process.run_status(cmd)?.stdout)
+        assert found.is_empty() || found.starts_with("/usr/bin/")
+        for (path, kept) in [
+            ("/a:/b", "/a:/b"),
+            (".:/a::bin:/b:", "/a:/b"),
+            (".::/usr/bin", "/usr/bin"),
+            ("", "/usr/local/bin:/usr/bin:/bin"),
+            (".:", "/usr/local/bin:/usr/bin:/bin"),
+        ] {
+            assert code_abs_path(path) == kept
+        }
+    }
+}
+
+test "only a regular file that is there, inside the root and reached without a link, is edited" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-edit")?
+        let dir: str = tmp.path()
+        defer tmp.close()?
+        assert codet_sh(dir, "mkdir d; : > d/f; : > big; ln -s d/f link; ln -s d through; mkfifo pipe")
+        for (rel, why) in [
+            ("d/f", ""),
+            ("big", ""),
+            ("gone", "it is deleted"),
+            ("link", "it is a symlink"),
+            ("through/f", "a directory on the way is a symlink or a file"),
+            ("nested/", "it is a nested repository"),
+            ("d", "it is a directory"),
+            ("pipe", "it is not a regular file"),
+            ("../x", "not a path inside the repository"),
+            (".git/config", "not a path inside the repository"),
+        ] {
+            assert (code_check_edit(dir, rel) ?? "") == why
+        }
+    }
+}
+
+test "the line is the change jumped to while in sight, else the first new line in sight" {
+    let rows: Vec<CodeRow> = Vec.new<CodeRow>()
+    // Terminal lines: hunk 0, context 1, removed 2..4 (wrapped), added 4, context 5, removed 6.
+    for (old_no, new_no) in [(0u32, 0u32), (10u32, 10u32), (11u32, 0u32), (0u32, 11u32), (12u32, 12u32), (13u32, 0u32)] {
+        rows.push(CodeRow { kind: CodeRowKind.Context, old_no, new_no, text: "", span_from: 0u32, span_to: 0u32 })
+    }
+    let diff: CodeDiff = CodeDiff { path: "f", rows: move rows, spans: [] }
+    let at: Vec<u32> = [0u32, 1u32, 2u32, 4u32, 5u32, 6u32]
+    let changes: Vec<u32> = [2u32, 6u32]
+    for (change, top, height, line) in [
+        (Option<u64>.None, 0u64, 8u64, 10u32),
+        (Option<u64>.Some(0u64), 0u64, 8u64, 11u32),
+        // Out of sight: the first row in sight.
+        (Option<u64>.Some(0u64), 4u64, 2u64, 11u32),
+        (Option<u64>.Some(1u64), 0u64, 2u64, 10u32),
+        // Only a removed row in sight.
+        (Option<u64>.Some(1u64), 6u64, 2u64, 0u32),
+        (Option<u64>.None, 0u64, 1u64, 0u32),
+    ] {
+        assert code_edit_line(diff, at.view_of(), changes.view_of(), change, top, height) == line
+    }
+}
+
+test "an editor that cannot run or fails at once is reported" {
+    let second: u64 = CODE_EDITOR_QUICK_NS
+    for (code, ran, want) in [
+        (0i32, 0u64, ""),
+        (1i32, 0u64, "ed: status"),
+        (1i32, second, ""),
+        (126i32, second * 60u64, "Could not start ed: not allowed to run"),
+        (127i32, 0u64, "Could not start ed: not found"),
+    ] {
+        assert code_editor_toast("ed", pty.ExitStatus.Exited(code.to_u32()), "status", ran) == want
+    }
+}
+
+/// Runs the view's next read and takes its reply in, as the main loop does.
+priv fn cedt_read(mut app: BtApp) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.Log, std.sys.Clock, std.sys.Poll }
+{
+    let .Some(job) = bt_code_job(mut app, std.sys.Clock.now()) else { return false }
+    let mux: BtMux = BtMux.None
+    defer bt_mux_release(move mux)
+    let reply: CodeReply = code_run_job(move job)
+    bt_code_reply(mut app, move reply, mux, std.sys.Clock.now())
+    true
+}
+
+/// The time by which a process the test waits for must have done its part.
+priv fn cedt_deadline() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + 10_000_000_000u64
+}
+
+/// Passes on what the editor writes, until it has ended.
+priv fn cedt_pump(mut app: BtApp) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.Log, std.sys.Clock, std.sys.Poll }
+{
+    let mux: BtMux = BtMux.None
+    defer bt_mux_release(move mux)
+    let until: u64 = cedt_deadline()
+    while std.sys.Clock.now() < until {
+        if code_editor_pane(app.wins[0u64].model) is .None { return true }
+        let events: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+        bt_poll_inline_locals(mut app, std.sys.Clock.now(), mut events)
+        bt_apply_mux_events(mut app, move events, mux, std.sys.Clock.now())
+        ui.WindowHost.wait(5u64)
+    }
+    false
+}
+
+priv fn cedt_edit(mut app: BtApp) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.Log, std.sys.Clock, std.sys.Poll }
+{
+    code_ask_edit(mut app.wins[0u64].model.code[0u64])
+    cedt_read(mut app) && code_editor_pane(app.wins[0u64].model) is .Some(_)
+}
+
+priv fn cedt_rows(c: CodeView) -> str {
+    let out: str = ""
+    if c.diff.len() > 0u64 {
+        for r in c.diff[0u64].rows { out.push("${r.text}\n") }
+    }
+    out
+}
+
+test "a script runs as the editor in the diff's place, and the diff comes back with its change" {
+    provide {
+        ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Host,
+        ui.desktop.Host.Memory, std.Log.Null, http.LiteralLookup,
+    } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-edit")?
+        let dir: str = tmp.path()
+        defer tmp.close()?
+        assert codet_sh(dir, "git init -q -b main repo; cd repo; printf 'one\\n' > a; printf 'x\\n' > b; git add .; git commit -qm x; printf 'two\\n' >> a; printf 'y\\n' >> b")
+        assert codet_sh(dir, "printf '#!/bin/sh\\nread typed\\necho \"added-by-editor $$typed\" >> \"$$1\"\\n' > edit; chmod +x edit")
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        // The variables are those of the client that owns the window.
+        app.groups.push(BtGroup {
+            id: 7u64,
+            conn: 0u64,
+            env: [("EDITOR", "${dir}/edit"), ("PATH", "/usr/bin:/bin")],
+            theme_override: .None,
+            cwd: "",
+        })
+        app.wins[0u64].group = 7u64
+        app.wins[0u64].model.panes[0u64].cwd = "${dir}/repo"
+        code_toggle(mut app.wins[0u64])
+        assert cedt_read(mut app)
+        assert app.wins[0u64].model.code[0u64].files.len() == 2u64
+        assert cedt_edit(mut app)
+        assert app.wins[0u64].model.panes.len() == 3u64 && app.wins[0u64].model.ws.tabs.len() == 1u64
+        let win_id: u64 = app.wins[0u64].model.win_id
+        // Switching to the terminals takes the focus from the editor, and coming back gives it.
+        for want in [false, true] {
+            code_toggle(mut app.wins[0u64])
+            let none: BtMux = BtMux.None
+            defer bt_mux_release(move none)
+            bt_sync_window_layout(mut app, win_id, none, 0u64, false)
+            assert app.wins[0u64].model.panes[2u64].state.focused == want
+        }
+        // The only tab would take the editor with it: it asks, as for the window.
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        bt_request_close_tab(mut app, win_id, 0u64, mux, 0u64)
+        assert bt_overlay_is_confirm_kind(app.wins[0u64].model.overlay, BtConfirmKind.CloseWindow)
+        app.wins[0u64].model.overlay = BtOverlay.None
+        // A click on the other file is refused; what is typed goes to the editor.
+        let l: CodeLayout = code_layout_of(app.wins[0u64].model)
+        let y: i32 = ((l.top + CODE_LIST_PAD_PT + CODE_ROW_H_PT * 2.0 + 2.0) * 16.0).to_i32()
+        for ev in [
+            dmtm_host_event(ui.engine.EV_DOWN, 0u32, 160i32, y),
+            dmtm_host_event(ui.engine.EV_TEXT, 0u32, 104i32, 104i32),
+            dmtm_host_event(ui.engine.EV_TEXT, 0u32, 105i32, 105i32),
+            dmtm_host_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0i32),
+        ] {
+            let _ = bt_handle_host_event(mut app, win_id, ev, "", mux, std.sys.Clock.now())
+        }
+        assert app.wins[0u64].model.toast == CODE_CLOSE_EDITOR_TOAST && app.wins[0u64].model.code[0u64].selected == 0u64
+        app.wins[0u64].model.toast = ""
+        assert cedt_pump(mut app)
+        assert app.wins[0u64].model.panes.len() == 2u64 && app.wins[0u64].model.toast == ""
+        assert cedt_read(mut app)
+        assert app.wins[0u64].model.code[0u64].files[app.wins[0u64].model.code[0u64].selected].path == "a"
+        assert cedt_rows(app.wins[0u64].model.code[0u64]).contains("added-by-editor hi")
+
+        // One that fails at once says so.
+        app.groups[0u64].env = [("EDITOR", "exit 3 #")]
+        assert cedt_edit(mut app)
+        assert cedt_pump(mut app)
+        assert app.wins[0u64].model.toast.contains("exit") && app.wins[0u64].model.toast.contains("3")
+
+        // Closing the window ends the editor's processes.
+        app.groups[0u64].env = [("EDITOR", "sleep 30 & echo $$! > ${dir}/pid; wait #")]
+        assert cedt_edit(mut app)
+        let pid: str = ""
+        let until: u64 = cedt_deadline()
+        while std.sys.Clock.now() < until {
+            pid = std.sys.Fs.read_text("${dir}/pid") ?? ""
+            if pid.ends_with("\n") { break }
+            ui.WindowHost.wait(5u64)
+        }
+        assert pid.ends_with("\n")
+        let proc: str = "/proc/${pid.trim()}/stat"
+        assert std.sys.Fs.exists(proc)?
+        bt_close_window_force(mut app, win_id, mux)
+        // The `sleep` is not ours to reap: wait for whoever is.
+        let gone: bool = false
+        let last: u64 = cedt_deadline()
+        while std.sys.Clock.now() < last {
+            if !std.sys.Fs.exists(proc)? { gone = true; break }
+            ui.WindowHost.wait(5u64)
+        }
+        assert gone
+    }
+}

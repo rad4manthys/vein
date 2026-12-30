@@ -1,0 +1,67 @@
+/// `vein --code-dump DIR [FILE]`: what the Code view reads, as plain text, with no window. For
+/// tests and testers; not in the help.
+namespace vein
+
+/// `.Some(exit status)` when the arguments ask for a dump.
+priv fn code_dump() -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc }
+{
+    let words: Vec<str> = std.os.args()
+    if words.is_empty() || words[0u64] != "--code-dump" { return .None }
+    if words.len() < 2u64 || words.len() > 3u64 {
+        std.sys.Stdio.eprintln("usage: vein --code-dump DIR [FILE]")
+        return .Some(2u8)
+    }
+    let file: Option<str> = if words.len() == 3u64 { .Some(words[2u64].clone()) } else { .None }
+    let out: str = ""
+    try {
+        match code_dump_text(words[1u64], file, mut out) {
+            .Ok(_) => {
+                std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+                .Some(0u8)
+            },
+            .Err(error) => {
+                let why: str = match error {
+                    .NoRepository => "no Git repository here",
+                    .Failed(message) => message,
+                }
+                std.sys.Stdio.eprintln("vein: ${why}")
+                .Some(1u8)
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => .Some(1u8),
+    }
+}
+
+/// The scan of `dir`, or with `file` the rows of that file (both entries when it is listed twice).
+priv fn code_dump_text(dir: str, file: Option<str>, mut out: str) -> Result<(), CodeError>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
+{
+    let snap: CodeSnapshot = match code_scan(dir) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let Some(want) = file else {
+        out.push("root\t${code_safe_label(snap.root)}\nbranch\t${snap.branch}\n")
+        out.push("files\t${snap.files.len()}\tmore\t${snap.more}\ttook_us\t${snap.took_ns / 1_000u64}\n")
+        for f in snap.files {
+            out.push("${f.kind}\t${f.staged}\t${f.unstaged}\t${f.counted}\t${f.added}\t${f.removed}\t${f.label}\n")
+        }
+        return .Ok(())
+    }
+    let found: bool = false
+    for f in snap.files {
+        if f.path != want { continue }
+        found = true
+        let began: u64 = std.sys.Clock.now()
+        let d: CodeDiff = match code_diff(snap.root, f) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        }
+        let took: u64 = (std.sys.Clock.now() - began) / 1_000u64
+        out.push("diff\t${f.label}\trows\t${d.rows.len()}\tspans\t${d.spans.len()}\ttook_us\t${took}\n")
+        for row in d.rows { out.push("${row.kind}\t${row.old_no}\t${row.new_no}\t${row.text}\n") }
+    }
+    if found { .Ok(()) } else { .Err(.Failed("that file has no changes")) }
+}

@@ -1,0 +1,296 @@
+/// Turns `CodeRow`s into the terminal text the diff pane is fed. Pure: the only escape sequences in
+/// the output are the ones written here; every character of a row goes through `code_safe_char`.
+namespace vein
+
+/// Rows drawn and characters of one row drawn; the data side cuts earlier, this is the backstop.
+priv const CODE_MAX_ROWS: u64 = 20_000u64
+priv const CODE_MAX_ROW_CHARS: u64 = 2_000u64
+/// Terminal lines one diff may take, wrapping included.
+priv const CODE_MAX_LINES: u64 = 60_000u64
+
+/// What the renderer needs from the theme.
+@derive(Copy, Eq)
+priv struct CodeColors {
+    add_bg: vt.Rgb,
+    del_bg: vt.Rgb,
+    hunk_bg: vt.Rgb,
+    gutter_fg: vt.Rgb,
+    mark_add: vt.Rgb,
+    mark_del: vt.Rgb,
+}
+
+priv struct CodeRender {
+    bytes: std.bytes.Bytes,
+    /// The first terminal line of each drawn row.
+    row_line: Vec<u32>,
+    /// The first terminal line of each run of added and removed rows.
+    changes: Vec<u32>,
+    lines: u64,
+}
+
+priv fn code_mix(a: vt.Rgb, b: vt.Rgb, t: f32) -> vt.Rgb {
+    vt.Rgb { r: code_mix_u8(a.r, b.r, t), g: code_mix_u8(a.g, b.g, t), b: code_mix_u8(a.b, b.b, t) }
+}
+
+priv fn code_mix_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a.to_f32() + (b.to_f32() - a.to_f32()) * t).to_u64().to_u8()
+}
+
+/// Tints over the theme's own background, so added and removed lines read in light and dark themes.
+priv fn code_colors(bg: vt.Rgb, fg: vt.Rgb, is_dark: bool) -> CodeColors {
+    let green: vt.Rgb = vt.Rgb { r: 46u8, g: 160u8, b: 67u8 }
+    let red: vt.Rgb = vt.Rgb { r: 248u8, g: 81u8, b: 73u8 }
+    let t: f32 = if is_dark { 0.20 } else { 0.17 }
+    CodeColors {
+        add_bg: code_mix(bg, green, t),
+        del_bg: code_mix(bg, red, t),
+        hunk_bg: code_mix(bg, fg, 0.07),
+        gutter_fg: code_mix(bg, fg, 0.52),
+        mark_add: code_mix(green, fg, 0.20),
+        mark_del: code_mix(red, fg, 0.20),
+    }
+}
+
+/// The character drawn for `c`: a control, a bidirectional control or a zero-width mark from a file
+/// must never reach the pane.
+priv fn code_safe_char(c: u32) -> u32 {
+    if c == 9u32 {
+        32u32
+    } else if c < 32u32 {
+        0x2400u32 + c
+    } else if c == 127u32 {
+        0x2421u32
+    } else if (c >= 0x80u32 && c <= 0x9Fu32)
+        || c == 0x061Cu32 || c == 0x200Bu32 || c == 0x200Eu32 || c == 0x200Fu32
+        || (c >= 0x2028u32 && c <= 0x202Eu32) || (c >= 0x2060u32 && c <= 0x2069u32) || c == 0xFEFFu32
+    {
+        0xFFFDu32
+    } else {
+        c
+    }
+}
+
+/// `raw` with every character passed through `code_safe_char`.
+priv fn code_safe_text(raw: str) -> str {
+    let out: str = ""
+    for c in raw.chars() {
+        out.push(std.text.from_scalar(code_safe_char(c)))
+    }
+    out
+}
+
+priv fn code_tone_sgr(tone: syntax.Tone) -> str {
+    match tone {
+        .Keyword => "35",
+        .StringLit => "32",
+        .Comment => "90",
+        .Number | .Constant => "33",
+        .Type => "36",
+        .Function | .Info => "34",
+        .Property => "36",
+        .Addition => "32",
+        .Deletion => "31",
+        .Plain | .Space | .Parameter | .Variable | .Operator | .Punctuation => "39",
+    }
+}
+
+priv fn code_push_rgb(mut out: std.bytes.Bytes, layer: u64, c: vt.Rgb) {
+    out.push_str("\x1b[$layer;2;")
+    out.push_u64(c.r.to_u64())
+    out.push_byte(59u8)
+    out.push_u64(c.g.to_u64())
+    out.push_byte(59u8)
+    out.push_u64(c.b.to_u64())
+    out.push_byte(109u8)
+}
+
+priv fn code_digits(n: u32) -> u64 {
+    let d: u64 = 1u64
+    let v: u32 = n / 10u32
+    while v > 0u32 {
+        d += 1u64
+        v /= 10u32
+    }
+    d
+}
+
+priv fn code_pad_number(mut out: std.bytes.Bytes, n: u32, width: u64) {
+    let used: u64 = if n == 0u32 { 0u64 } else { code_digits(n) }
+    for _ in used..width {
+        out.push_byte(32u8)
+    }
+    if n != 0u32 {
+        out.push_u64(n.to_u64())
+    }
+}
+
+/// The line-number column: both numbers, or only the new one in a narrow pane.
+@derive(Copy)
+priv struct CodeGutter {
+    digits: u64,
+    both: bool,
+}
+
+priv fn code_gutter(diff: CodeDiff, cols: u64) -> CodeGutter {
+    let top: u32 = 1u32
+    for row in diff.rows {
+        if row.old_no > top { top = row.old_no }
+        if row.new_no > top { top = row.new_no }
+    }
+    let digits: u64 = if code_digits(top) < 3u64 { 3u64 } else { code_digits(top) }
+    CodeGutter { digits, both: cols >= 48u64 }
+}
+
+/// Columns the gutter takes, its sign and the space after it included.
+priv fn code_gutter_cols(g: CodeGutter) -> u64 {
+    if g.both { g.digits * 2u64 + 4u64 } else { g.digits + 3u64 }
+}
+
+priv fn code_push_gutter(mut out: std.bytes.Bytes, g: CodeGutter, row: CodeRow, colors: CodeColors, first: bool) {
+    code_push_rgb(mut out, 38u64, colors.gutter_fg)
+    if g.both {
+        code_pad_number(mut out, if first { row.old_no } else { 0u32 }, g.digits)
+        out.push_byte(32u8)
+    }
+    let number: u32 = if g.both || row.new_no != 0u32 { row.new_no } else { row.old_no }
+    code_pad_number(mut out, if first { number } else { 0u32 }, g.digits)
+    out.push_byte(32u8)
+    match row.kind {
+        .Added => {
+            code_push_rgb(mut out, 38u64, colors.mark_add)
+            out.push_str(if first { "+" } else { " " })
+        }
+        .Removed => {
+            code_push_rgb(mut out, 38u64, colors.mark_del)
+            out.push_str(if first { "-" } else { " " })
+        }
+        .Context | .Hunk | .Note => out.push_byte(32u8),
+    }
+    out.push_str(" \x1b[39m")
+}
+
+/// Sets the row's background; the `\x1b[K` that follows carries it to the right edge.
+priv fn code_push_ground(mut out: std.bytes.Bytes, kind: CodeRowKind, colors: CodeColors) {
+    match kind {
+        .Added => code_push_rgb(mut out, 48u64, colors.add_bg),
+        .Removed => code_push_rgb(mut out, 48u64, colors.del_bg),
+        .Hunk => code_push_rgb(mut out, 48u64, colors.hunk_bg),
+        .Context | .Note => {}
+    }
+}
+
+/// The tone at byte `at`, moving `next` past the spans that ended before it.
+priv fn code_tone_at(spans: [syntax.Span], to: u64, mut next: u64, at: u64) -> syntax.Tone {
+    while next < to && spans[next].end <= at {
+        next += 1u64
+    }
+    if next < to && spans[next].start <= at { spans[next].tone } else { syntax.Tone.Plain }
+}
+
+/// Draws `diff` for a pane `cols` wide. Rows are wrapped here (the pane does not wrap), so the line a
+/// row starts on is known exactly.
+priv fn code_render(diff: CodeDiff, cols: u64, colors: CodeColors) -> CodeRender {
+    let g: CodeGutter = code_gutter(diff, cols)
+    let gutter: u64 = code_gutter_cols(g)
+    let room: u64 = if cols > gutter + 4u64 { cols - gutter } else { 4u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // No wrapping and no cursor: every line below ends itself.
+    out.push_str("\x1b[0m\x1b[?7l\x1b[?25l\x1b[H\x1b[2J\x1b[3J")
+    let row_line: Vec<u32> = Vec.new<u32>()
+    let changes: Vec<u32> = Vec.new<u32>()
+    let lines: u64 = 0u64
+    let in_change: bool = false
+    let spans: [syntax.Span] = diff.spans.view_of()
+    let total: u64 = diff.rows.len()
+    let i: u64 = 0u64
+    while i < total && i < CODE_MAX_ROWS && lines < CODE_MAX_LINES {
+        let kind: CodeRowKind = diff.rows[i].kind
+        let changed: bool = kind is .Added | .Removed
+        if changed && !in_change {
+            changes.push(lines.to_u32())
+        }
+        in_change = changed
+        row_line.push(lines.to_u32())
+        if lines > 0u64 { out.push_str("\r\n") }
+        lines += 1u64
+        code_push_ground(mut out, kind, colors)
+        // Erase first: with the cursor held on the last column, erasing after the text takes it.
+        out.push_str("\x1b[K")
+        if kind is .Hunk | .Note {
+            code_push_rgb(mut out, 38u64, colors.gutter_fg)
+            out.push_str(if kind is .Note { "\x1b[3m  " } else { "  " })
+        } else {
+            code_push_gutter(mut out, g, diff.rows[i], colors, true)
+        }
+        let width: u64 = if kind is .Hunk | .Note { if cols > 6u64 { cols - 2u64 } else { 4u64 } } else { room }
+        let span_next: u64 = diff.rows[i].span_from.to_u64()
+        let span_to: u64 = std.num.min(diff.rows[i].span_to.to_u64(), spans.len())
+        let used: u64 = 0u64
+        let at: u64 = 0u64
+        let count: u64 = 0u64
+        let tone: syntax.Tone = syntax.Tone.Plain
+        for c in diff.rows[i].text.chars() {
+            if count >= CODE_MAX_ROW_CHARS {
+                out.push_str("…")
+                break
+            }
+            let drawn: u32 = code_safe_char(c)
+            let w: u64 = ui.tokens.scalar_width(drawn)
+            if used + w > width && used > 0u64 {
+                // Hunk headers and notes are cut; code wraps under its own column.
+                if kind is .Hunk | .Note { break }
+                if lines >= CODE_MAX_LINES { break }
+                out.push_str("\x1b[0m\r\n")
+                lines += 1u64
+                code_push_ground(mut out, kind, colors)
+                out.push_str("\x1b[K")
+                code_push_gutter(mut out, g, diff.rows[i], colors, false)
+                if !(tone is .Plain) { out.push_str("\x1b[${code_tone_sgr(tone)}m") }
+                used = 0u64
+            }
+            if !(kind is .Hunk | .Note) {
+                let next_tone: syntax.Tone = code_tone_at(spans, span_to, mut span_next, at)
+                if next_tone != tone {
+                    tone = next_tone
+                    out.push_str("\x1b[${code_tone_sgr(tone)}m")
+                }
+            }
+            out.push_str(std.text.from_scalar(drawn))
+            used += w
+            at += code_utf8_len(c)
+            count += 1u64
+        }
+        out.push_str("\x1b[0m")
+        i += 1u64
+    }
+    if i < total {
+        out.push_str("\r\n\x1b[3m  diff cut here: too many rows\x1b[0m")
+        lines += 1u64
+    }
+    CodeRender { bytes: move out, row_line: move row_line, changes: move changes, lines }
+}
+
+priv fn code_utf8_len(c: u32) -> u64 {
+    if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+}
+
+/// The row drawn on terminal line `line`.
+priv fn code_row_at(row_line: [u32], line: u64) -> u64 {
+    let after: u64 = std.slice.partition_point(row_line, |l: u32| -> bool { l.to_u64() <= line })
+    if after == 0u64 { 0u64 } else { after - 1u64 }
+}
+
+/// Whether two diffs draw the same, so a rescan that changed nothing leaves the pane alone.
+priv fn code_diff_eq(a: CodeDiff, b: CodeDiff) -> bool {
+    if a.path != b.path || a.rows.len() != b.rows.len() || a.spans.len() != b.spans.len() {
+        return false
+    }
+    for i in 0u64..a.rows.len() {
+        if !(a.rows[i].kind == b.rows[i].kind) || a.rows[i].old_no != b.rows[i].old_no
+            || a.rows[i].new_no != b.rows[i].new_no || a.rows[i].text != b.rows[i].text
+        {
+            return false
+        }
+    }
+    true
+}

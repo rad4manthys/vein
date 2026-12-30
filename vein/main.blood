@@ -3287,6 +3287,26 @@ priv fn bt_sync_window_layout(
         }
         ri += 1u64
     }
+    // The editor takes the diff's place, whether or not Code is on screen now.
+    let editor: Option<PaneId> = code_editor_pane(app.wins[wi].model)
+    if editor is .Some(id) {
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), id) is .Some(pi) {
+            let area: ui.Rect = code_layout_of(app.wins[wi].model).pane
+            let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.wins[wi].model.panes[pi].state.handle_input(
+                ui.terminal.PaneInput.Resize { width_pt: area.w, height_pt: area.h },
+                now_ns,
+                mut actions,
+            )
+            if immediate {
+                app.wins[wi].model.panes[pi].state.tick(now_ns.saturating_add(bt_RESIZE_FLUSH_NS), mut actions)
+            }
+            if actions.len() > 0u64 {
+                bt_dispatch_pane_actions(mut app, win_id, id, mut actions, mux, now_ns, false, false)
+            }
+        }
+    }
+    let code_open: bool = app.wins[wi].model.code_open
     let pane_ids: Vec<PaneId> = Vec.with_capacity<PaneId>(app.wins[wi].model.panes.len())
     let pi0: u64 = 0u64
     while pi0 < app.wins[wi].model.panes.len() {
@@ -3296,7 +3316,7 @@ priv fn bt_sync_window_layout(
     let k: u64 = 0u64
     while k < pane_ids.len() {
         let pid: PaneId = pane_ids[k]
-        let want_focus: bool = win_focused && (active_pane == .Some(pid))
+        let want_focus: bool = win_focused && (if editor == .Some(pid) { code_open } else { active_pane == .Some(pid) })
         let f_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
         let changed: bool = false
         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
@@ -3316,7 +3336,8 @@ priv fn bt_sync_window_layout(
     }
     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
         if app.wins[wi2].pane_capture_id is .Some(cap_id) {
-            if ly_active_pane(app.wins[wi2].model.ws) != .Some(cap_id) {
+            let held: bool = bt_input_pane(app.wins[wi2].model) is .Some((id, _)) && id == cap_id
+            if !held {
                 bt_clear_win_pointer_state(mut app.wins[wi2])
             }
         }
@@ -3337,7 +3358,7 @@ priv fn apply_workspace_osc_ext(
         .Unchanged => true,
         .Progress => { model.dirty = true; true }
         .Pointer => {
-            if bt_pane_in_active_tab(model.ws, pane_id) {
+            if bt_pane_shown(model, pane_id) {
                 sync_cursor = true
             }
             true
@@ -3382,6 +3403,7 @@ priv fn bt_dispatch_pane_actions(
                         .Deny => {}
                         .Ask => {
                             let is_active: bool = ly_active_pane(app.wins[wi].model.ws) == .Some(pane_id)
+                                || (app.wins[wi].model.code_open && code_editor_pane(app.wins[wi].model) == .Some(pane_id))
                             if (app.wins[wi].model.overlay is BtOverlay.None) && is_active {
                                 app.wins[wi].pending_clipboard = text.clone()
                                 bt_clear_win_pointer_state(mut app.wins[wi])
@@ -3425,7 +3447,9 @@ priv fn bt_dispatch_pane_actions(
                 dm_open_link(target, !is_remote)
             }
             .OscExt(ext) => {
-                if ext is .ProgramStatus { status, .. } && status is .Report { state, .. } {
+                if ext is .ProgramStatus { status, .. } && status is .Report { state, .. }
+                    && code_editor_pane(app.wins[wi].model) != .Some(pane_id)
+                {
                     let reported: AgentState = bt_agent_state_of_report(state)
                     if agent_report(mut app.wins[wi].model.panes[pi].agent, reported, now_ns) {
                         app.wins[wi].model.dirty = true
@@ -3467,18 +3491,8 @@ priv fn bt_dispatch_pane_actions(
     }
 }
 
-priv fn bt_spawn_pane(
-    mut app: BtApp,
-    win_id: u64,
-    pane_id: PaneId,
-    size: vt.GridSize,
-    cwd: str,
-    cmd: str,
-    allow_cwd_fallback: bool,
-    mux: view BtMux,
-    now_ns: u64,
-) -> Result<(), str> needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .Err("failed to open window") }
+/// A pane of window `wi`, themed and measured as its others are.
+priv fn bt_new_pane_state(app: BtApp, wi: u64, size: vt.GridSize) -> ui.terminal.PaneState needs { ui.WindowHost } {
     let group: u64 = app.wins[wi].group
     let (theme, theme_kind, _) = bt_resolve_active_theme(app.cfg, bt_group_theme(app, group))
     let state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(
@@ -3505,6 +3519,39 @@ priv fn bt_spawn_pane(
     state.italic_face = italic_face
     state.bold_italic_face = bold_italic_face
     state.color_emoji_icons = app.wins[wi].sh.has_cap(ui.CAP_ICONS)
+    state
+}
+
+/// Hands a new shell or editor to whoever reads it, and returns its id.
+priv fn bt_add_local(mut app: BtApp, move local: ui.terminal.LocalSession, mux: view BtMux) -> u64 needs { pty.PtySys, std.os.Libc } {
+    let mux_id: u64 = app.next_mux_id
+    app.next_mux_id += 1u64
+    if bt_mux_is_active(mux) {
+        bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: move local })
+    } else {
+        app.inline_locals.push(BtInlineLocal {
+            mux_id,
+            local: move local,
+            tx_buf: std.bytes.Bytes.new(),
+        })
+    }
+    mux_id
+}
+
+priv fn bt_spawn_pane(
+    mut app: BtApp,
+    win_id: u64,
+    pane_id: PaneId,
+    size: vt.GridSize,
+    cwd: str,
+    cmd: str,
+    allow_cwd_fallback: bool,
+    mux: view BtMux,
+    now_ns: u64,
+) -> Result<(), str> needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .Err("failed to open window") }
+    let group: u64 = app.wins[wi].group
+    let state: ui.terminal.PaneState = bt_new_pane_state(app, wi, size)
     let mode: DmMode = if app.is_demo {
         DmMode.Demo
     } else {
@@ -3553,18 +3600,8 @@ priv fn bt_spawn_pane(
     let is_running: bool = false
     match move tr {
         .Local(local) | .LocalDraining(local) => {
-            mux_id = app.next_mux_id
-            app.next_mux_id += 1u64
             is_running = true
-            if bt_mux_is_active(mux) {
-                bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: move local })
-            } else {
-                app.inline_locals.push(BtInlineLocal {
-                    mux_id,
-                    local: move local,
-                    tx_buf: std.bytes.Bytes.new(),
-                })
-            }
+            mux_id = bt_add_local(mut app, move local, mux)
         }
         .Static => {}
         .Remote { ws, auth_header, .. } => {
@@ -3942,7 +3979,9 @@ priv fn bt_request_close_pane(
             title = app.wins[wi].model.panes[pi].title.clone()
         }
     }
-    if need_confirm {
+    if bt_editor_guards_last(app, wi, true) {
+        bt_request_close_window(mut app, win_id, mux)
+    } else if need_confirm {
         bt_clear_pending_clipboard_if_overlay(mut app, wi)
         bt_clear_win_pointer_state(mut app.wins[wi])
         app.wins[wi].model.overlay = BtOverlay.Confirm {
@@ -3968,7 +4007,9 @@ priv fn bt_request_close_tab(
         return
     }
     let running: u64 = bt_count_running_in_tab(app.wins[wi].model, tab_idx)
-    if app.cfg.confirm_close && running > 0u64 {
+    if bt_editor_guards_last(app, wi, false) {
+        bt_request_close_window(mut app, win_id, mux)
+    } else if app.cfg.confirm_close && running > 0u64 {
         let tab_raw: u64 = ly_tab_raw(app.wins[wi].model.ws.tabs[tab_idx].id)
         let title: str = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[tab_idx], tab_idx)
         bt_clear_pending_clipboard_if_overlay(mut app, wi)
@@ -4734,7 +4775,7 @@ priv fn bt_send_focused_input(
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let .Some(pid) = ly_active_pane(app.wins[wi].model.ws) else { return }
+    let .Some((pid, _)) = bt_input_pane(app.wins[wi].model) else { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return }
     if app.wins[wi].model.panes[pi].state.has_pending_snapshot() {
         app.wins[wi].model.panes[pi].state.flush_snapshot()
@@ -4753,8 +4794,17 @@ priv fn bt_exec_action(
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if bt_code_action(mut app, win_id, action, mux, now_ns) {
+        return
+    }
     match action {
         .Unbound => {}
+        .ToggleCodeView => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                code_toggle(mut app.wins[wi])
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            }
+        }
         .NewTab => bt_exec_new_tab(mut app, win_id, mux, now_ns),
         .CloseTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
@@ -4958,7 +5008,7 @@ priv fn bt_exec_action(
         .SendText(idx) => {
             if idx < app.keymap.send_texts.len() {
                 if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                    if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                    if bt_input_pane(app.wins[wi].model) is .Some((pid, _)) {
                         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
                             let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
                             let payload: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -4970,6 +5020,60 @@ priv fn bt_exec_action(
             }
         }
     }
+}
+
+/// What an action does while the window shows Code. True when that was all of it: nothing that acts
+/// on a terminal pane may reach one that is out of sight.
+priv fn bt_code_action(
+    mut app: BtApp,
+    win_id: u64,
+    action: BtAction,
+    mux: view BtMux,
+    now_ns: u64,
+) -> bool needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if !app.wins[wi].model.code_open {
+        return false
+    }
+    if app.wins[wi].model.code.len() > 0u64 {
+        code_stir(mut app.wins[wi].model.code[0u64])
+    }
+    // These act on the editor as on any terminal.
+    if code_editor_pane(app.wins[wi].model) is .Some(_) && action is (.Copy | .OpenFind | .Paste | .SendText(_)) {
+        return false
+    }
+    match action {
+        .Copy => code_pane_input(mut app.wins[wi], ui.terminal.PaneInput.Copy, now_ns),
+        .OpenFind => {
+            bt_clear_pending_clipboard_if_overlay(mut app, wi)
+            app.wins[wi].model.overlay = BtOverlay.None
+            app.wins[wi].model.dirty = true
+            code_pane_input(mut app.wins[wi], ui.terminal.PaneInput.OpenFind, now_ns)
+        }
+        // Into the palette or the find bar; never into a shell.
+        .Paste => {
+            if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+                return false
+            }
+            let finding: bool = app.wins[wi].model.code.len() > 0u64 && app.wins[wi].model.code[0u64].pane.len() > 0u64
+                && app.wins[wi].model.code[0u64].pane[0u64].overlay is ui.terminal.Overlay.Find(_)
+            if finding && app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                code_pane_input(mut app.wins[wi], ui.terminal.PaneInput.Paste(clip), now_ns)
+            }
+        }
+        // These ask for a terminal: go back to them, then do it.
+        .NewTab | .NextAgent | .FocusAgent(_) => {
+            code_toggle(mut app.wins[wi])
+            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            return false
+        }
+        .ClosePane | .CloseTab | .MoveTabLeft | .MoveTabRight | .SplitRight | .SplitDown
+        | .FocusLeft | .FocusRight | .FocusUp | .FocusDown | .EqualizeSplits | .ToggleZoom
+        | .ResizeLeft | .ResizeRight | .ResizeUp | .ResizeDown | .JumpPrevPrompt | .JumpNextPrompt
+        | .ClearScrollback | .SendText(_) => {}
+        _ => return false,
+    }
+    true
 }
 
 priv fn bt_handle_msg(
@@ -5793,6 +5897,9 @@ priv fn bt_handle_host_event(
         app.wins[wi].model.had_focus = true
         app.wins[wi].ime_has_state = false
         app.focused_win_id = win_id
+        if app.wins[wi].model.code_open && app.wins[wi].model.code.len() > 0u64 {
+            app.wins[wi].model.code[0u64].want_scan = true
+        }
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
         return true
     }
@@ -5870,6 +5977,20 @@ priv fn bt_handle_host_event(
             .Unmatched => {}
         }
     }
+    let editor: Option<PaneId> = code_editor_pane(app.wins[wi].model)
+    if app.wins[wi].model.code_open && editor is .Some(id) {
+        // A release that left the pane still belongs to it.
+        let released: bool = (ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_MOVE)
+            && app.wins[wi].pane_capture_id == .Some(id)
+        if released || code_takes(app.wins[wi], ev) {
+            return bt_code_editor_event(mut app, win_id, ev, ime_text, mux, now_ns)
+        }
+    } else if app.wins[wi].model.code_open && code_takes(app.wins[wi], ev) {
+        if code_event(mut app.wins[wi], ev, ime_text, now_ns) is .Some(toast) {
+            bt_set_toast(mut app, win_id, toast, now_ns)
+        }
+        return app.wins[wi].model.dirty
+    }
     if ev.kind == ui.engine.EV_KEY {
         if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
             if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
@@ -5879,7 +6000,7 @@ priv fn bt_handle_host_event(
                     if !is_repeat && !mods.ctrl && !mods.alt && !mods.super_key
                         && (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == ui.engine.HOST_KEY_SPACE)
                     {
-                        bt_close_pane_force(mut app, win_id, pid, mux, now_ns)
+                        bt_request_close_pane(mut app, win_id, pid, mux, now_ns)
                         return true
                     }
                 }
@@ -6018,7 +6139,9 @@ priv fn bt_handle_host_event(
         }
         if !in_bar && !bar_pressed {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
-                if !app.wins[wi2].bar_press_active && (app.wins[wi2].model.overlay is BtOverlay.None) {
+                if !app.wins[wi2].bar_press_active && (app.wins[wi2].model.overlay is BtOverlay.None)
+                    && !app.wins[wi2].model.code_open
+                {
                     let bounds: ui.Rect = bt_ws_bounds(app.wins[wi2].model)
                     let res: LyLayoutResult = ly_compute_rects(app.wins[wi2].model.ws, bounds, BT_DIVIDER_PT)
                     if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
@@ -6123,7 +6246,7 @@ priv fn bt_desired_cursor(win: BtWin) -> ui.PointerCursor {
     let want_cursor: ui.PointerCursor = .Default
     if win.dragging {
         want_cursor = if win.drag_dir == .Horizontal { .ResizeEW } else { .ResizeNS }
-    } else if win.model.overlay is BtOverlay.None {
+    } else if win.model.overlay is BtOverlay.None && !win.model.code_open {
         let bar_h: f32 = bt_chrome_bar_height(win.model)
         if !(win.pane_buttons_down == 0u8 && win.has_ptr && bar_h > 0.0 && win.pointer_y < bar_h) {
             let bounds: ui.Rect = bt_ws_bounds(win.model)
@@ -6149,6 +6272,12 @@ priv fn bt_desired_cursor(win: BtWin) -> ui.PointerCursor {
                 want_cursor = grid_cursor(over_link, osc_cursor)
             }
         }
+    } else if win.model.overlay is BtOverlay.None && win.has_ptr {
+        if bt_input_pane(win.model) is .Some((id, rect)) && win.pointer_x >= rect.x && win.pointer_y >= rect.y {
+            if bt_find_pane_idx(win.model.panes.view_of(), id) is .Some(pi) {
+                want_cursor = grid_cursor(win.model.panes[pi].state.hover is .Some, win.model.panes[pi].pointer_cursor)
+            }
+        }
     }
     want_cursor
 }
@@ -6164,9 +6293,8 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
     }
     let next_ime: DmImeSnap = DmImeSnap {}
     if win.model.is_focused && (win.model.overlay is BtOverlay.None) {
-        if ly_active_pane(win.model.ws) is .Some(pid) {
+        if bt_input_pane(win.model) is .Some((pid, rect)) {
             if bt_find_pane_idx(win.model.panes.view_of(), pid) is .Some(pi) {
-                let rect: ui.Rect = bt_pane_rect_for(win.model, pid)
                 match win.model.panes[pi].state.snap.cursor {
                     .Visible { row, col, .. } => {
                         let is_dw: bool = row < win.model.panes[pi].state.snap.rows.len()
@@ -6262,10 +6390,11 @@ priv fn bt_step_present_window(
     if !win.sh.is_open() {
         return
     }
-    let any_pane_dirty: bool = false
+    code_sync(mut win, now_ns)
+    let any_pane_dirty: bool = win.model.code_open && code_pane_dirty(win.model)
     let i: u64 = 0u64
     while i < win.model.panes.len() {
-        if bt_pane_in_active_tab(win.model.ws, win.model.panes[i].id) {
+        if bt_pane_shown(win.model, win.model.panes[i].id) {
             if win.model.panes[i].state.has_pending_snapshot() {
                 win.model.panes[i].state.flush_snapshot()
             }
@@ -6295,13 +6424,16 @@ priv fn bt_step_present_window(
         win.first_frame = false
         let j: u64 = 0u64
         while j < win.model.panes.len() {
-            if bt_pane_in_active_tab(win.model.ws, win.model.panes[j].id) {
+            if bt_pane_shown(win.model, win.model.panes[j].id) {
                 win.model.panes[j].state.dirty = false
             }
             j += 1u64
         }
+        if win.model.code_open && win.model.code.len() > 0u64 && win.model.code[0u64].pane.len() > 0u64 {
+            win.model.code[0u64].pane[0u64].dirty = false
+        }
         kind = bt_win_step_host(mut win)
-        if !offscreen && win.sh.has_cap(ui.CAP_A11Y) {
+        if !offscreen && !win.model.code_open && win.sh.has_cap(ui.CAP_A11Y) {
             if ly_active_pane(win.model.ws) is .Some(pid) {
                 if bt_find_pane_idx(win.model.panes.view_of(), pid) is .Some(pi) {
                     let tr: DmA11yTracker = win.model.panes[pi].a11y_tracker
@@ -6325,10 +6457,13 @@ priv fn bt_step_present_window(
         if !offscreen && !win.sh.has_pending_submit() {
             let k: u64 = 0u64
             while k < win.model.panes.len() {
-                if bt_pane_in_active_tab(win.model.ws, win.model.panes[k].id) {
+                if bt_pane_shown(win.model, win.model.panes[k].id) {
                     win.model.panes[k].state.mark_presented()
                 }
                 k += 1u64
+            }
+            if win.model.code_open && win.model.code.len() > 0u64 && win.model.code[0u64].pane.len() > 0u64 {
+                win.model.code[0u64].pane[0u64].mark_presented()
             }
         }
     }
@@ -6448,6 +6583,10 @@ priv fn bt_apply_mux_events(
                 if bt_find_pane_by_mux(app.wins.view_of(), mux_id) is .Some((win_id, pane_id)) {
                     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { continue }
                     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { continue }
+                    // Something ran in this window: what Code shows may be out of date.
+                    if app.wins[wi].model.code_open && app.wins[wi].model.code.len() > 0u64 {
+                        code_stir(mut app.wins[wi].model.code[0u64])
+                    }
                     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
                     app.wins[wi].model.panes[pi].state.feed_local_deferred(
                         bytes.view_of(),
@@ -6478,9 +6617,23 @@ priv fn bt_apply_mux_events(
                     }
                 }
             }
-            .Agent(report) => bt_agent_event(mut app, report),
+            .Agent(report) => {
+                bt_agent_event(mut app, report)
+                // An agent did something: look again soon.
+                for i in 0u64..app.wins.len() {
+                    if app.wins[i].model.code_open && app.wins[i].model.code.len() > 0u64 {
+                        code_stir(mut app.wins[i].model.code[0u64])
+                    }
+                }
+            }
             .Exited { mux_id, exit_status, status } => {
                 if bt_find_pane_by_mux(app.wins.view_of(), mux_id) is .Some((win_id, pane_id)) {
+                    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi)
+                        && code_editor_pane(app.wins[wi].model) == .Some(pane_id)
+                    {
+                        bt_code_editor_exited(mut app, win_id, pane_id, exit_status, status, mux, now_ns)
+                        continue
+                    }
                     dm_record_initial_cmd_exit(app.initial_cmd_mux_id, mux_id, exit_status, mut app.initial_cmd_exit_code)
                     bt_record_group_exit(mut app, mux_id, exit_status)
                     bt_agent_exit(mut app, mux_id, dm_exit_status_to_u8(exit_status), now_ns)
@@ -6491,7 +6644,10 @@ priv fn bt_apply_mux_events(
                             app.wins[wi].model.panes[pi].exit_status = status.clone()
                         }
                     }
-                    if exit_status.is_success() {
+                    // The last pane stays, with its banner, rather than take a running editor along.
+                    let keep: bool = bt_find_win_idx(app.wins.view_of(), win_id) is .Some(k)
+                        && bt_editor_guards_last(app, k, true)
+                    if exit_status.is_success() && !keep {
                         bt_close_pane_force(mut app, win_id, pane_id, mux, now_ns)
                     } else if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
                         if bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), pane_id) is .Some(pi2) {
@@ -6525,6 +6681,86 @@ priv fn bt_apply_mux_events(
     }
 }
 
+/// Only one read runs at a time, so whichever view is waiting is the one it was for.
+priv fn bt_code_lost(mut app: BtApp, now_ns: u64) needs { std.Log } {
+    std.Log.log(.Warn, "vein", "a repository read was lost", [])
+    for i in 0u64..app.wins.len() {
+        if app.wins[i].model.code.len() > 0u64 {
+            code_lost(mut app.wins[i].model.code[0u64], now_ns)
+        }
+    }
+}
+
+/// The next read of a repository that a window showing Code wants; one runs at a time.
+priv fn bt_code_job(mut app: BtApp, now_ns: u64) -> Option<CodeJob> needs { std.sys.Env } {
+    for i in 0u64..app.wins.len() {
+        if app.wins[i].model.code_open && app.wins[i].model.code.len() > 0u64 {
+            let win_id: u64 = app.wins[i].model.win_id
+            // The repository shown does not change under a running editor.
+            let cwd: str = if code_editor_pane(app.wins[i].model) is .Some(_) {
+                app.wins[i].model.code[0u64].cwd.clone()
+            } else {
+                bt_focused_cwd(app, win_id)
+            }
+            // A pane that reported none started where vein did; the view says which that is.
+            if cwd.is_empty() {
+                cwd = std.sys.Env.var("PWD") ?? "."
+            }
+            let focused: bool = app.wins[i].model.is_focused
+            let seq: u64 = app.wins[i].model.code[0u64].seq
+            let job: Option<CodeJob> = code_next_job(mut app.wins[i].model.code[0u64], win_id, cwd, focused, now_ns)
+            if app.wins[i].model.code[0u64].seq != seq {
+                app.wins[i].model.dirty = true
+            }
+            if move job is .Some(found) {
+                let next: CodeJob = move found
+                if next.edit {
+                    let env: Vec<(str, str)> = bt_client_env(app, app.wins[i].group)
+                    next.visual = code_env_get(env.view_of(), "VISUAL")
+                    next.editor = code_env_get(env.view_of(), "EDITOR")
+                    next.search = code_env_get(env.view_of(), "PATH")
+                }
+                return .Some(move next)
+            }
+        }
+    }
+    .None
+}
+
+priv fn bt_code_reply(mut app: BtApp, move reply: CodeReply, mux: view BtMux, now_ns: u64)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.Log }
+{
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), reply.win_id) else { return }
+    if app.wins[wi].model.code.len() == 0u64 {
+        return
+    }
+    if reply.edit is .Some(_) {
+        let CodeReply { seq, win_id, path, kind, edit, .. } = move reply
+        if seq != app.wins[wi].model.code[0u64].seq {
+            return
+        }
+        app.wins[wi].model.code[0u64].busy = false
+        // The selection may have moved while the file was checked.
+        let c: u64 = app.wins[wi].model.code[0u64].selected
+        if c >= app.wins[wi].model.code[0u64].files.len() || app.wins[wi].model.code[0u64].files[c].path != path
+            || !(app.wins[wi].model.code[0u64].files[c].kind == kind)
+        {
+            return
+        }
+        if move edit is .Some(found) {
+            match move found {
+                .Ok(start) => bt_code_open_editor(mut app, win_id, move start, mux, now_ns),
+                .Err(why) => bt_set_toast(mut app, win_id, why, now_ns),
+            }
+        }
+        return
+    }
+    let rows: u64 = code_layout_of(app.wins[wi].model).list_rows
+    if code_apply(mut app.wins[wi].model.code[0u64], move reply, rows, now_ns) {
+        app.wins[wi].model.dirty = true
+    }
+}
+
 priv fn bt_tick_windows(
     mut app: BtApp,
     mux: view BtMux,
@@ -6552,11 +6788,18 @@ priv fn bt_tick_windows(
             }
             pi += 1u64
         }
+        if app.wins[wi].model.code_open && app.wins[wi].model.code.len() > 0u64
+            && app.wins[wi].model.code[0u64].pane.len() > 0u64
+        {
+            // The pane has no shell: only its scrollbar and find bar have anything to do.
+            let unused: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            app.wins[wi].model.code[0u64].pane[0u64].tick(now_ns, mut unused)
+        }
         wi += 1u64
     }
 }
 
-priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
+priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64, reading: bool = false) -> u64 {
     if w.model.dirty || w.input_dirty || w.first_frame || w.pending_show || w.sh.has_pending_submit() {
         return 0u64
     }
@@ -6570,7 +6813,7 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     let pane_dirty: bool = false
     let pi: u64 = 0u64
     while pi < w.model.panes.len() {
-        let in_active: bool = bt_pane_in_active_tab(w.model.ws, w.model.panes[pi].id)
+        let in_active: bool = bt_pane_shown(w.model, w.model.panes[pi].id)
         if in_active
             && (w.model.panes[pi].state.dirty
                 || w.model.panes[pi].state.has_pending_snapshot()
@@ -6584,6 +6827,16 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
         }
         pi += 1u64
     }
+    if w.model.code_open && w.model.code.len() > 0u64 {
+        // One read at a time: a view that is due waits for the one in flight, not in a spin.
+        if !reading {
+            wait = dm_clamp_deadline_ms(wait, now_ns, code_deadline_ns(w.model.code[0u64], w.model.is_focused))
+        }
+        if w.model.code[0u64].pane.len() > 0u64 {
+            wait = dm_clamp_deadline_ms(wait, now_ns, w.model.code[0u64].pane[0u64].next_tick_deadline_ns(now_ns))
+            pane_dirty = pane_dirty || code_pane_dirty(w.model)
+        }
+    }
     if pane_dirty {
         if !w.has_presented {
             return 0u64
@@ -6593,7 +6846,7 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     wait
 }
 
-priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64) -> u64 {
+priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64, reading: bool = false) -> u64 {
     if app.cfg_changed && !app.cfg_store.path.is_empty() {
         return 0u64
     }
@@ -6607,7 +6860,7 @@ priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64) -> u64 {
     }
     let wi: u64 = 0u64
     while wi < app.wins.len() {
-        wait = bt_win_wait_ms(app.wins[wi], now_ns, wait)
+        wait = bt_win_wait_ms(app.wins[wi], now_ns, wait, reading)
         if wait == 0u64 {
             return 0u64
         }
@@ -6754,6 +7007,37 @@ priv fn bt_run_headless_demo(
                 app.wins[wi].model.dirty = true
             }
         }
+        .Code | .CodeEdit | .CodeEmpty | .CodeNoRepo => {
+            bt_exec_action(mut app, win_id, BtAction.ToggleCodeView, mux, now0)
+            // The first read, done here rather than on a task.
+            if bt_code_job(mut app, now0) is .Some(job) {
+                let reply: CodeReply = match parsed.headless_mode {
+                    .CodeEmpty => CodeReply {
+                        seq: job.seq,
+                        win_id,
+                        scan: .Some(.Ok(CodeSnapshot { root: "", branch: "main", files: [], more: 0u64, took_ns: 0u64 })),
+                        path: "",
+                        kind: CodeKind.Modified,
+                        diff: .None,
+                        took_ns: 0u64,
+                    },
+                    .CodeNoRepo => CodeReply {
+                        seq: job.seq,
+                        win_id,
+                        scan: .Some(.Err(CodeError.NoRepository)),
+                        path: "",
+                        kind: CodeKind.Modified,
+                        diff: .None,
+                        took_ns: 0u64,
+                    },
+                    _ => code_run_job(move job),
+                }
+                bt_code_reply(mut app, move reply, mux, now0)
+            }
+            if parsed.headless_mode is .CodeEdit {
+                bt_code_demo_editor(mut app, win_id, now0)
+            }
+        }
         .SettingsText => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 app.wins[wi].model.overlay = BtOverlay.Settings { tab: BtSettingsTab.Typography }
@@ -6861,7 +7145,7 @@ priv fn bt_run_app_inner(
     mut app: BtApp,
     parsed: DmArgs,
     mux: view BtMux,
-) -> u8 needs { BtLinuxSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, BtWinHostSys, BtConsoleHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+) -> u8 needs { BtLinuxSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, BtWinHostSys, BtConsoleHost, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let now0: u64 = std.sys.Clock.now()
     app.last_cfg_poll_ns = now0
     if app.is_demo {
@@ -6895,9 +7179,26 @@ priv fn bt_run_app_inner(
         next_ns: now0.saturating_add(1_000_000_000u64),
         cursor: (0u64, 0u64),
     }
+    // A read is handed to its task through here: a task takes no owned local.
+    let code_queue = std.sync.Channel<CodeJob>.new(1u64)
+    scope {
+    // At most one read of a repository at a time, on a task.
+    let code_jobs = Vec.new_linear<std.tasks.Task<Option<CodeReply>, std.tasks.NoError>>()
+    let code_started_ns: u64 = 0u64
     while bt_keep_running(mut app, mux) {
         app.quit_prompted_this_tick = false
         let now_ns: u64 = std.sys.Clock.now()
+        if code_jobs.len() > 0u64 && std.tasks.Task.is_finished(code_jobs[0u64]) {
+            try {
+                let done = code_jobs.pop_linear()?
+                match std.tasks.Task.join_ok(move done) {
+                    .Some(reply) => bt_code_reply(mut app, move reply, mux, now_ns),
+                    .None => bt_code_lost(mut app, now_ns),
+                }
+            } catch {
+                std.NotFound => bt_code_lost(mut app, now_ns),
+            }
+        }
         let mux_events: Vec<BtMuxEvent> = match mux {
             .Active { shared, waker } => bt_mux_drain_events(shared, waker),
             .None => Vec.new<BtMuxEvent>(),
@@ -6914,9 +7215,14 @@ priv fn bt_run_app_inner(
             continue
         }
         bt_sync_all_win_titlebars(mut app)
-        let wait_ms: u64 = bt_compute_wait_ms(app, std.sys.Clock.now())
+        let wait_ms: u64 = bt_compute_wait_ms(app, std.sys.Clock.now(), code_jobs.len() > 0u64)
         if lat.left > 0u64 && lat.key_ns == 0u64 {
             wait_ms = dm_clamp_deadline_ms(wait_ms, std.sys.Clock.now(), .Some(lat.next_ns))
+        }
+        // A read in flight is looked for often at first, then less.
+        if code_jobs.len() > 0u64 {
+            let look_ms: u64 = if dm_elapsed_ns(code_started_ns, std.sys.Clock.now()) < 100_000_000u64 { 4u64 } else { 25u64 }
+            wait_ms = std.num.min(wait_ms, look_ms)
         }
         if app.had_events {
             wait_ms = 0u64
@@ -7011,7 +7317,22 @@ priv fn bt_run_app_inner(
             app.quitting = true
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, post_ns)
+        if code_jobs.len() == 0u64 {
+            if bt_code_job(mut app, post_ns) is .Some(job) {
+                code_started_ns = post_ns
+                if code_queue.try_send(move job) is .Ok(_) {
+                    code_jobs.push_linear(fork { code_run_queued(code_queue) })
+                } else {
+                    bt_code_lost(mut app, post_ns)
+                }
+            }
+        }
     }
+    std.Vec.drain_with(move code_jobs, |move done: std.tasks.Task<Option<CodeReply>, std.tasks.NoError>| {
+        let _ = std.tasks.Task.join_ok(move done)
+    })
+    }
+    std.sync.Channel.release(move code_queue)
     bt_finish_groups(mut app, mux)
     bt_close_all(mut app, mux)
     dm_finish_cmd_exit_code(true, app.initial_cmd_exit_code)
@@ -7251,8 +7572,15 @@ pub fn main() -> u8 {
     if hook {
         return 0u8
     }
+    // Hidden: print what the Code view reads, before any pool or window (`code_dump.blood`).
+    let dumped: Option<u8> = provide { std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc } {
+        code_dump()
+    }
+    if dumped is .Some(status) {
+        return status
+    }
     provide {
-        std.sys.SystemEnv,
+        std.sys.Env.Snapshot,
         std.sys.FsSys,
         std.sys.SystemFs,
         std.sys.SystemStdio,

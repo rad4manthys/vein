@@ -25,6 +25,13 @@ opening time unchanged (278 ms to a visible prompt before and after, n=7). Not c
 2026-12-29: Memory: a 64 MB block reserved by wgpu-native explains 114 MB per window; an optional
 patched library (`tools/wgpu-native-low-memory.patch`, root `README.md`) gives 52 MB at equal speed.
 
+2026-12-29: M4 (Code view, `docs/M4-CODE.md`) built and installed: `Ctrl+;` switches a window between
+the terminals and the repository's changes; diff in the terminal's own font; live; `Enter` edits in
+`$VISUAL`/`$EDITOR`/Neovim in the diff's place. Live window: switch drawn in 2 ms, list in 28 ms on this
+repository, 0.1 s with 6,000 changed files; the line being read stays put while the file changes. Files and
+states match Git on 30 local repositories. Independent test pass done; its findings are fixed or listed below.
+Printing speed, window opening (235 ms against 249, noise) and memory unchanged against the last build.
+
 Gate: check ok; tests `vein`, `ui.terminal`, `ui.kit`, Linux fallback pass; `blood lint` exits 1
 on upstream warnings only. Upstream `ui` tests (`vendor/PATCHES.md`): 5 fail, 4 of them also on the
 untouched tag; the fifth is a font-alias test (M1).
@@ -47,4 +54,13 @@ Known limits:
 - Server windows: shells inherit the GPU driver's descriptors (as later tabs already do); no
   quick-terminal hotkey; no Hyprland `exec` rules; non-UTF-8 environment entries are dropped.
 
-Next: the owner's keyboard checks, then M4 (code view).
+- Code view: `+`/`-` counts can be lower than `git diff --numstat` (a shorter diff, as `--minimal`); untracked
+  files whose names are not UTF-8 are missing; `core.excludesFile` and `ignore =` for submodules are not read;
+  copying from a diff takes the line numbers along; a repository with a split or sparse index is refused.
+- An editor belongs to its window: closing the tab it was opened from leaves it running in Code.
+- The first window after a monitor is added can take about 106 MB instead of 62 (also before M4; cause unknown).
+
+Not checked for the Code view: a real keyboard (dead keys in the editor), copy and paste in it, several
+windows of one server.
+
+Next: the owner's use of the Code view; then staging and committing from it.

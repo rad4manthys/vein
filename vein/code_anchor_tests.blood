@@ -1,0 +1,164 @@
+/// Keeping the reading position when the file changes under the reader, through the same two steps
+/// the app takes: the reply is applied, then the pane is drawn.
+namespace vein
+
+/// One hunk: the first old and new line numbers, then one mark per row (` `, `-`, `+`).
+priv fn cant_diff(hunks: [(u32, u32, str)]) -> CodeDiff {
+    let rows: Vec<CodeRow> = Vec.new<CodeRow>()
+    for h in hunks {
+        rows.push(CodeRow { kind: CodeRowKind.Hunk, old_no: 0u32, new_no: 0u32, text: "@@", span_from: 0u32, span_to: 0u32 })
+        let old: u32 = h.0
+        let new: u32 = h.1
+        for c in h.2.chars() {
+            let mark: str = std.text.from_scalar(c)
+            let kind: CodeRowKind = if mark == "-" { .Removed } else if mark == "+" { .Added } else { .Context }
+            rows.push(CodeRow {
+                kind,
+                old_no: if mark == "+" { 0u32 } else { old },
+                new_no: if mark == "-" { 0u32 } else { new },
+                text: "line", span_from: 0u32, span_to: 0u32,
+            })
+            if mark != "+" { old += 1u32 }
+            if mark != "-" { new += 1u32 }
+        }
+    }
+    CodeDiff { path: "a", rows: move rows, spans: [] }
+}
+
+priv fn cant_run(mark: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0u64..n { out.push(mark) }
+    out
+}
+
+priv fn cant_show(mut win: BtWin, move diff: CodeDiff, width: f32) {
+    let c: u64 = 0u64
+    let reply: CodeReply = CodeReply {
+        seq: win.model.code[c].seq, win_id: 0u64, scan: .None, path: "a", kind: CodeKind.Modified,
+        diff: .Some(.Ok(move diff)), took_ns: 0u64,
+    }
+    let _ = code_apply(mut win.model.code[c], move reply, 10u64, 0u64)
+    win.model.win_w = width
+}
+
+/// The terminal line of the row numbered `no` (old side, or new), in the diff on screen.
+priv fn cant_line(c: CodeView, no: u32, old: bool) -> Option<u64> {
+    for i in 0u64..c.diff[0u64].rows.len() {
+        if (if old { c.diff[0u64].rows[i].old_no } else { c.diff[0u64].rows[i].new_no }) == no {
+            return .Some(c.row_line[i].to_u64())
+        }
+    }
+    .None
+}
+
+/// The big hunk the reader is in, `shift` lines further down the new file.
+priv fn cant_middle(shift: u32) -> (u32, u32, str) {
+    (200u32, 201u32 + shift, "${cant_run(" ", 40u64)}-+${cant_run(" ", 40u64)}")
+}
+
+priv struct CantCase {
+    name: str,
+    /// Lines of the diff above the top, counted from the row of old line 220.
+    above: u64,
+    after: Vec<CodeDiff>,
+    width: f32,
+    /// The old line expected on screen, and how far below the top.
+    want: u32,
+    height: u64,
+}
+
+priv fn cant_case(name: str, above: u64, move after: CodeDiff, want: u32, height: u64) -> CantCase {
+    let diffs: Vec<CodeDiff> = Vec.new<CodeDiff>()
+    diffs.push(move after)
+    CantCase { name: name.clone(), above, after: move diffs, width: 800.0, want, height }
+}
+
+priv fn cant_first(shift: u32) -> (u32, u32, str) { (50u32, 50u32 + shift, "   +   ") }
+
+priv fn cant_last() -> (u32, u32, str) { (400u32, 401u32, cant_run(" ", 80u64)) }
+
+test "the reading position stays on the HEAD line when the diff is replaced" {
+    provide { ui.WindowHost } {
+        let cases: Vec<CantCase> = Vec.new<CantCase>()
+        cases.push(cant_case("a line inserted above", 0u64,
+            cant_diff([(1u32, 1u32, "+   "), (50u32, 51u32, "   +   "), cant_middle(1u32), cant_last()]), 220u32, 0u64))
+        cases.push(cant_case("lines removed above", 0u64,
+            cant_diff([(1u32, 1u32, "--   "), (50u32, 48u32, "   +   "), cant_middle(0u32), cant_last()]), 220u32, 0u64))
+        cases.push(cant_case("a new hunk above", 0u64,
+            cant_diff([cant_first(0u32), (100u32, 101u32, "   +++++   "), cant_middle(5u32), cant_last()]), 220u32, 0u64))
+        // Gone from the diff: the nearest old line that is left takes its place.
+        cases.push(cant_case("the hunk in sight reverted", 0u64, cant_diff([cant_first(0u32), cant_last()]), 55u32, 0u64))
+        cases.push(cant_case("an edit inside the hunk in sight", 0u64,
+            cant_diff([cant_first(0u32), (200u32, 201u32, "${cant_run(" ", 30u64)}-++++${cant_run(" ", 19u64)}"), cant_last()]), 220u32, 0u64))
+        cases.push(cant_case("an edit below", 0u64,
+            cant_diff([cant_first(0u32), cant_middle(0u32), cant_last(), (600u32, 601u32, "  + ")]), 220u32, 0u64))
+        cases.push(cant_case("the top on a hunk header", 21u64,
+            cant_diff([(1u32, 1u32, "+   "), (50u32, 51u32, "   +   "), cant_middle(1u32), cant_last()]), 220u32, 21u64))
+        let twice: CantCase = cant_case("two replacements before one draw", 0u64,
+            cant_diff([(1u32, 1u32, "+   "), (50u32, 51u32, "   +   "), cant_middle(1u32), cant_last()]), 220u32, 0u64)
+        twice.after.push(cant_diff([(1u32, 1u32, "++++   "), (50u32, 54u32, "   +   "), cant_middle(4u32), cant_last()]))
+        cases.push(move twice)
+        let narrower: CantCase = cant_case("a new width at the same time", 0u64,
+            cant_diff([(1u32, 1u32, "+   "), (50u32, 51u32, "   +   "), cant_middle(1u32), cant_last()]), 220u32, 0u64)
+        narrower.width = 500.0
+        cases.push(move narrower)
+
+        for case in move cases {
+            let CantCase { name, above, after, width, want, height } = move case
+            let .Some(win) = dmtm_bt_multi_win() else { assert false; return }
+            win.model.code_open = true
+            win.model.code.push(CodeView {})
+            win.model.code[0u64].files.push(cvt_file("a", CodeKind.Modified))
+            cant_show(mut win, cant_diff([cant_first(0u32), cant_middle(0u32), cant_last()]), 800.0)
+            code_sync(mut win, 1u64)
+            let .Some(at) = cant_line(win.model.code[0u64], 220u32, true) else { assert false; return }
+            code_set_top(mut win.model.code[0u64].pane[0u64], at - above)
+            // Hidden while the replies come in.
+            win.model.code_open = false
+            for diff in move after {
+                cant_show(mut win, move diff, width)
+                code_sync(mut win, 2u64)
+            }
+            win.model.code_open = true
+            code_sync(mut win, 3u64)
+            let top: u64 = code_top(win.model.code[0u64].pane[0u64])
+            let line: Option<u64> = cant_line(win.model.code[0u64], want, true)
+            if line != .Some(top + height) {
+                dbg(name)
+                dbg((top, line))
+            }
+            assert line == .Some(top + height)
+            win.scene.close()
+        }
+
+        // At the very top it stays at the top, whatever appears there.
+        // An untracked file has no old side: the new line is kept as it grows at the end.
+        for (from, marks, top_line) in [(0u32, cant_run(" ", 80u64), 0u32), (1u32, cant_run("+", 80u64), 30u32)] {
+            let .Some(win) = dmtm_bt_multi_win() else { assert false; return }
+            win.model.code_open = true
+            win.model.code.push(CodeView {})
+            win.model.code[0u64].files.push(cvt_file("a", CodeKind.Modified))
+            cant_show(mut win, cant_diff([(1u32, from, marks.clone())]), 800.0)
+            code_sync(mut win, 1u64)
+            if top_line != 0u32 {
+                let .Some(at) = cant_line(win.model.code[0u64], top_line, false) else { assert false; return }
+                code_set_top(mut win.model.code[0u64].pane[0u64], at)
+            }
+            let grown: str = "${marks}${cant_run("+", 5u64)}"
+            let next: CodeDiff = if top_line == 0u32 {
+                cant_diff([(1u32, 1u32, "+++"), (1u32, 4u32, marks.clone())])
+            } else {
+                cant_diff([(1u32, from, grown)])
+            }
+            cant_show(mut win, move next, 800.0)
+            code_sync(mut win, 2u64)
+            let top: u64 = code_top(win.model.code[0u64].pane[0u64])
+            if top_line == 0u32 {
+                assert top == 0u64
+            } else {
+                assert cant_line(win.model.code[0u64], top_line, false) == .Some(top)
+            }
+            win.scene.close()
+        }
+    }
+}

@@ -1,0 +1,249 @@
+namespace vein
+
+priv fn cvt_file(path: str, kind: CodeKind) -> CodeFile {
+    CodeFile { path: path.clone(), label: path.clone(), kind, staged: false, unstaged: true, added: 1u32, removed: 0u32, counted: true }
+}
+
+priv fn cvt_scan(seq: u64, paths: [str], diff_path: str) -> CodeReply {
+    let files: Vec<CodeFile> = Vec.new<CodeFile>()
+    for p in paths {
+        files.push(cvt_file(p, CodeKind.Modified))
+    }
+    CodeReply {
+        seq,
+        win_id: 1u64,
+        scan: .Some(.Ok(CodeSnapshot { root: "/r", branch: "main", files: move files, more: 0u64, took_ns: 100_000_000u64 })),
+        path: diff_path.clone(),
+        kind: CodeKind.Modified,
+        diff: .Some(.Ok(code_note_diff(diff_path, "d"))),
+        took_ns: 100_000_000u64,
+    }
+}
+
+test "layout hides the list in a narrow window" {
+    let wide = code_layout(1000.0, 600.0, 0.0)
+    assert wide.list_w == 280.0 && wide.pane.x == 281.0 && wide.pane.y == CODE_HEADER_H_PT + BT_DIVIDER_PT
+    let narrow = code_layout(400.0, 600.0, 52.0)
+    assert narrow.list_w == 0.0 && narrow.pane.x == 0.0 && narrow.pane.w == 400.0
+    assert code_layout(3000.0, 600.0, 0.0).list_w == 340.0
+}
+
+test "the list is grouped and keeps the selection in sight" {
+    let files: Vec<CodeFile> = Vec.new<CodeFile>()
+    files.push(cvt_file("c", CodeKind.Conflict))
+    files.push(cvt_file("m", CodeKind.Deleted))
+    files.push(cvt_file("u", CodeKind.Untracked))
+    let items = code_items(files.view_of(), 7u64)
+    assert items.len() == 7u64
+    assert items[0u64].title == "Conflicts" && items[2u64].title == "Changed" && items[4u64].title == "Untracked"
+    assert items[6u64].title == "and 7 more" && !items[6u64].is_file
+    // top, line to show, rows in sight, lines: the new top.
+    for (top, at, rows, total, want) in [
+        (0u64, 1u64, 10u64, 100u64, 0u64),
+        (0u64, 10u64, 10u64, 100u64, 1u64),
+        (50u64, 20u64, 10u64, 100u64, 19u64),
+        (95u64, 99u64, 10u64, 100u64, 90u64),
+        (5u64, 2u64, 10u64, 4u64, 0u64),
+    ] {
+        assert code_list_top(top, at, rows, total) == want
+    }
+}
+
+priv fn cvt_key(a: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a, b: 0i32, t_ns: 0u64 }
+}
+
+priv fn cvt_text(b: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: b, b, t_ns: 0u64 }
+}
+
+test "plain keys, never chords" {
+    let none = vt.KeyMods.none()
+    let ctrl = vt.KeyMods { ctrl: true, ..vt.KeyMods.none() }
+    let shift = vt.KeyMods { shift: true, ..vt.KeyMods.none() }
+    assert code_plain_key(cvt_key(ui.engine.HOST_KEY_UP), none) == .Some(CodeKey.File(-1i64))
+    assert code_plain_key(cvt_text(106i32), none) == .Some(CodeKey.File(1i64))
+    assert code_plain_key(cvt_text(107i32), none) == .Some(CodeKey.File(-1i64))
+    assert code_plain_key(cvt_text(110i32), none) == .Some(CodeKey.Change(1i64))
+    assert code_plain_key(cvt_text(112i32), none) == .Some(CodeKey.Change(-1i64))
+    assert code_plain_key(cvt_text(101i32), none) == .Some(CodeKey.Edit)
+    assert code_plain_key(cvt_key(ui.engine.HOST_KEY_ENTER), none) == .Some(CodeKey.Edit)
+    assert code_plain_key(cvt_key(ui.engine.HOST_KEY_SPACE), shift) == .Some(CodeKey.Page(-1i64))
+    assert code_plain_key(cvt_key(ui.engine.HOST_KEY_PAGE_DOWN), none) == .Some(CodeKey.Page(1i64))
+    assert code_plain_key(cvt_text(106i32), ctrl) == .None
+    assert code_plain_key(cvt_text(122i32), none) == .None
+}
+
+test "n and p walk the changes" {
+    let changes: [u32; 3] = [1u32, 20u32, 40u32]
+    // last jumped to, top line, direction: the change to go to.
+    for (at, top, dir, want) in [
+        (Option<u64>.None, 0u64, 1i64, Option<u64>.Some(1u64)),
+        (Option<u64>.None, 30u64, 1i64, Option<u64>.Some(2u64)),
+        (Option<u64>.None, 30u64, -1i64, Option<u64>.Some(1u64)),
+        (Option<u64>.Some(1u64), 0u64, 1i64, .Some(2u64)),
+        (Option<u64>.Some(2u64), 0u64, 1i64, .Some(2u64)),
+        (Option<u64>.Some(0u64), 0u64, -1i64, .Some(0u64)),
+        (Option<u64>.None, 50u64, 1i64, Option<u64>.None),
+    ] {
+        assert code_next_change(changes, at, top, dir) == want
+    }
+}
+
+test "rescans keep the selected file, stale replies are dropped, hidden or unfocused has no timer" {
+    let c: CodeView = CodeView {}
+    let second: u64 = 5_000_000_001u64
+    let first = code_next_job(mut c, 1u64, "/r", true, 0u64)
+    assert first is .Some(_)
+    assert code_next_job(mut c, 1u64, "/r", true, 0u64) is .None
+    assert code_apply(mut c, cvt_scan(c.seq, ["a", "b"], "a"), 10u64, 1u64)
+    assert c.phase is .Ready && c.diff.len() == 1u64 && code_next_scan_ns(c.pace) == second
+    assert code_deadline_ns(c, true) == .Some(second) && code_deadline_ns(c, false) == .None
+    assert code_next_job(mut c, 1u64, "/r", true, 1u64) is .None
+    assert code_next_job(mut c, 1u64, "/r", false, second) is .None
+
+    assert code_select(mut c, 1u64, 10u64)
+    assert c.diff.len() == 0u64
+    // The diff of the file left behind arrives late.
+    let late = CodeReply { seq: c.seq, win_id: 1u64, scan: .None, path: "a", kind: CodeKind.Modified, diff: .Some(.Ok(code_note_diff("a", "d"))), took_ns: 0u64 }
+    assert !code_apply(mut c, move late, 10u64, 0u64)
+    assert c.diff.len() == 0u64 && c.want_diff
+
+    // A new file sorts before the selected one.
+    assert code_apply(mut c, cvt_scan(c.seq, ["0", "a", "b"], "b"), 10u64, 0u64)
+    assert c.selected == 2u64 && c.diff[0u64].path == "b"
+    let version: u64 = c.version
+    assert !code_apply(mut c, cvt_scan(c.seq, ["0", "a", "b"], "b"), 10u64, 0u64)
+    assert c.version == version
+
+    let moved = code_next_job(mut c, 1u64, "/other", true, second)
+    assert moved is .Some(_) && c.phase is .Reading && c.files.len() == 0u64
+    assert !code_apply(mut c, cvt_scan(c.seq - 1u64, ["a"], "a"), 10u64, 0u64)
+    let none = CodeReply { seq: c.seq, win_id: 1u64, scan: .Some(.Err(CodeError.NoRepository)), path: "", kind: CodeKind.Modified, diff: .None, took_ns: 0u64 }
+    assert code_apply(mut c, move none, 10u64, 0u64)
+    assert c.phase is .NoRepository
+}
+
+test "the line at the top is found again in a changed diff" {
+    let rows: Vec<CodeRow> = Vec.new<CodeRow>()
+    for n in 1u64..=5u64 {
+        rows.push(CodeRow { kind: CodeRowKind.Context, old_no: n.to_u32(), new_no: n.to_u32(), text: "x", span_from: 0u32, span_to: 0u32 })
+    }
+    let diff = CodeDiff { path: "a", rows: move rows, spans: Vec.new<syntax.Span>() }
+    // The second row wraps over lines 1 to 3, and the top is inside it.
+    let lines: [u32; 5] = [0u32, 1u32, 4u32, 5u32, 6u32]
+    let at = code_anchor([(1u32, 1u32), (2u32, 2u32), (3u32, 3u32), (4u32, 4u32), (5u32, 5u32)], lines, 2u64)
+    assert at.row == 1u64 && at.sub == 1u64 && at.old_no == 2u32 && at.below == -1i64
+    assert code_anchor_top(diff, lines, 7u64, at) == 2u64
+    // At a width where it no longer wraps, the top cannot go past it.
+    assert code_anchor_top(diff, [0u32, 1u32, 2u32, 3u32, 4u32], 5u64, at) == 1u64
+}
+
+test "a queued read runs on a task" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        provide { std.sys.Env.Snapshot } {
+        let queue = std.sync.Channel<CodeJob>.new(1u64)
+        defer std.sync.Channel.release(move queue)
+        let job = CodeJob { seq: 3u64, win_id: 1u64, cwd: "/r", scan: true, path: "", kind: CodeKind.Modified, root: "", file: [] }
+        assert queue.try_send(move job) is .Ok(_)
+        scope {
+            let task = fork { code_run_queued(queue) }
+            let reply = std.tasks.Task.join_ok(move task)
+            assert reply is .Some(_)
+        }
+        }
+    }
+}
+
+test "the wait grows with the cost and with quiet scans, up to a ceiling that follows the cost" {
+    let s: u64 = 1_000_000_000u64
+    // what the scan took, quiet scans: the wait.
+    for (took, quiet, want) in [
+        (4_000_000u64, 0u64, s),
+        (1_000_000u64, 1_000_000u64, s),
+        (40_000_000u64, 0u64, 2u64 * s),
+        (900_000_000u64, 0u64, 10u64 * s),
+        (4_000_000u64, 1u64, 2u64 * s),
+        (4_000_000u64, 3u64, 4u64 * s),
+        (4_000_000u64, 1_000_000u64, 4u64 * s),
+        (40_000_000u64, 2u64, 8u64 * s),
+        (40_000_000u64, 3u64, 10u64 * s),
+        (std.u64.MAX, 7u64, 10u64 * s),
+    ] {
+        assert code_next_scan_ns(CodePace { at_ns: s, took_ns: took, quiet }) == s + want
+    }
+    assert code_next_scan_ns(CodePace { at_ns: 0u64, took_ns: s, quiet: 0u64 }) == 0u64
+
+    let c: CodeView = CodeView {}
+    let _ = code_next_job(mut c, 1u64, "/r", true, 0u64)
+    for quiet in [0u64, 1u64, 2u64] {
+        let _ = code_apply(mut c, cvt_scan(c.seq, ["a"], "a"), 10u64, s)
+        assert c.pace.quiet == quiet
+    }
+    code_stir(mut c)
+    assert c.pace.quiet == 0u64
+    // What happened while a scan ran keeps the wait short after it.
+    let _ = code_apply(mut c, cvt_scan(c.seq, ["a"], "a"), 10u64, s)
+    assert c.pace.quiet == 0u64
+}
+
+test "a lost read frees the view and waits before the next one" {
+    let c: CodeView = CodeView {}
+    assert code_next_job(mut c, 1u64, "/r", true, 0u64) is .Some(_)
+    code_lost(mut c, 7u64)
+    assert !c.busy && code_next_scan_ns(c.pace) == 7u64 + CODE_SCAN_MIN_NS
+    assert code_next_job(mut c, 1u64, "/r", true, 8u64) is .None
+    assert code_next_job(mut c, 1u64, "/r", true, 7u64 + CODE_SCAN_MIN_NS) is .Some(_)
+}
+
+test "a path listed twice is selected and answered by its kind" {
+    let files: Vec<CodeFile> = Vec.new<CodeFile>()
+    files.push(cvt_file("a", CodeKind.Deleted))
+    files.push(cvt_file("b", CodeKind.Modified))
+    files.push(cvt_file("a", CodeKind.Untracked))
+    for (path, kind, want) in [
+        ("a", CodeKind.Deleted, Option<u64>.Some(0u64)),
+        ("a", CodeKind.Untracked, Option<u64>.Some(2u64)),
+        ("b", CodeKind.Added, Option<u64>.Some(1u64)),
+        ("c", CodeKind.Added, Option<u64>.None),
+    ] {
+        assert code_find_file(files.view_of(), path, kind) == want
+    }
+    let c: CodeView = CodeView { files: move files, selected: 2u64 }
+    let other = CodeReply { seq: 0u64, win_id: 1u64, scan: .None, path: "a", kind: CodeKind.Deleted, diff: .Some(.Ok(code_note_diff("a", "d"))), took_ns: 0u64 }
+    assert !code_apply(mut c, move other, 10u64, 0u64)
+    assert c.diff.len() == 0u64 && c.want_diff
+}
+
+/// One point a cell: a wide character takes two.
+priv fn cvt_cells(s: str) -> f32 {
+    let w: u64 = 0u64
+    for c in s.chars() { w += ui.tokens.scalar_width(c) }
+    w.to_f32()
+}
+
+test "a long path loses folders before its name, and the name its middle" {
+    for (path, room, folder, name) in [
+        ("vendor/ui/terminal/pane.blood", 29.0f32, "vendor/ui/terminal/", "pane.blood"),
+        ("vendor/ui/terminal/pane.blood", 28.0f32, "…/ui/terminal/", "pane.blood"),
+        ("vendor/ui/terminal/pane.blood", 23.0f32, "…/terminal/", "pane.blood"),
+        ("vendor/ui/terminal/pane.blood", 14.0f32, "…/", "pane.blood"),
+        ("vendor/ui/terminal/pane.blood", 11.0f32, "", "pane.blood"),
+        ("vein/code_git_tests.blood", 15.0f32, "", "code_…sts.blood"),
+        ("README.md", 9.0f32, "", "README.md"),
+        ("README.md", 6.0f32, "", "RE….md"),
+        ("README.md", 0.0f32, "", "…"),
+        ("third/repos/blood/", 40.0f32, "third/repos/", "blood/"),
+        ("third/repos/blood/", 9.0f32, "…/", "blood/"),
+        ("docs/界界/界界.md", 14.0f32, "…/界界/", "界界.md"),
+        ("docs/界界界界.md", 8.0f32, "", "界界….md"),
+    ] {
+        let got: (str, str) = code_fit_path(path, room, |s: str| -> f32 { cvt_cells(s) })
+        if got.0 != folder || got.1 != name {
+            dbg(path.clone())
+            dbg("${got.0} | ${got.1}")
+        }
+        assert got.0 == folder && got.1 == name
+        assert cvt_cells(got.0) + cvt_cells(got.1) <= std.f32.max(room, 1.0)
+    }
+}

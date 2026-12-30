@@ -1,0 +1,458 @@
+/// The editor in the diff's place. It is an ordinary pane entry whose id the workspace tree does
+/// not hold, so output, resize, clipboard rules, theme, font, exit and the running count take the
+/// paths every terminal takes, while tabs, splits, focus moves and agents never see it.
+namespace vein
+
+priv const CODE_EDITORS: [str; 4] = ["nvim", "vim", "vi", "nano"]
+/// Editors known to take `+LINE`.
+priv const CODE_LINE_EDITORS: [str; 9] = ["nvim", "vim", "vi", "view", "nano", "emacs", "emacsclient", "kak", "micro"]
+priv const CODE_EDITOR_QUICK_NS: u64 = 1_000_000_000u64
+priv const CODE_CLOSE_EDITOR_TOAST: str = "Close the editor first"
+
+/// The editor that is running.
+priv struct CodeEditorRun {
+    pane: PaneId,
+    path: str,
+    kind: CodeKind,
+    /// The path made safe to show.
+    label: str,
+    name: str,
+    started_ns: u64,
+}
+
+/// What it takes to start an editor on a file that passed its checks.
+priv struct CodeEditStart {
+    /// The arguments of `/bin/sh`.
+    argv: Vec<str>,
+    name: str,
+    root: str,
+    path: str,
+    kind: CodeKind,
+    label: str,
+}
+
+// ---- which editor and how ----
+
+/// The first word of a command, or what its opening quote holds.
+priv fn code_first_word(command: str) -> str {
+    let s: str = command.trim()
+    let quote: str = if s.starts_with("'") { "'" } else if s.starts_with("\"") { "\"" } else { "" }
+    let body: str = if quote.is_empty() { s.clone() } else { s[1u64..s.len()].clone() }
+    let out: str = ""
+    for c in body.chars() {
+        let one: str = std.text.from_scalar(c)
+        if (quote.is_empty() && (one == " " || one == "\t" || one == "\n")) || one == quote {
+            break
+        }
+        out.push(one)
+    }
+    out
+}
+
+priv fn code_base_name(word: str) -> str {
+    let out: str = ""
+    for part in word.split("/") {
+        if !part.is_empty() {
+            out = part.clone()
+        }
+    }
+    out
+}
+
+/// `$VISUAL`, else `$EDITOR`; blank counts as unset.
+priv fn code_pick_editor(visual: str, editor: str) -> Option<str> {
+    if !visual.trim().is_empty() {
+        .Some(visual.clone())
+    } else if !editor.trim().is_empty() {
+        .Some(editor.clone())
+    } else {
+        .None
+    }
+}
+
+/// The absolute entries of a `PATH`: a relative or empty one would let the directory the editor
+/// runs in, a repository, supply programs.
+priv fn code_abs_path(path: str) -> str {
+    let kept: str = ""
+    for part in path.split(":") {
+        if part.starts_with("/") {
+            if !kept.is_empty() { kept.push(":") }
+            kept.push(part)
+        }
+    }
+    if kept.is_empty() { "/usr/local/bin:/usr/bin:/bin" } else { kept }
+}
+
+priv fn code_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// The first of [[CODE_EDITORS]] that is an executable file in an absolute entry of `path`.
+priv fn code_find_editor(path: str) -> Option<str> needs { std.sys.Fs } {
+    for name in CODE_EDITORS {
+        for dir in path.split(":") {
+            if !dir.starts_with("/") { continue }
+            let full: str = std.path.join(dir, name)
+            let .Some(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))).ok() else { continue }
+            if st.kind is std.sys.FileKind.File && (st.mode & 0o111u16) != 0u16 {
+                return .Some(full)
+            }
+        }
+    }
+    .None
+}
+
+/// The arguments of `/bin/sh`, as Git runs an editor: the command may hold arguments of its own,
+/// and the file is always an argument, never part of the shell text.
+priv fn code_editor_argv(command: str, line: u32, file: str) -> Vec<str> {
+    let argv: Vec<str> = ["-c", "${command} \"$$@\"", command.clone()]
+    let name: str = code_base_name(code_first_word(command))
+    let takes: bool = CODE_LINE_EDITORS.any(|e: str| -> bool { e == name })
+    if takes && line > 0u32 {
+        argv.push("+${line}")
+    }
+    argv.push(file.clone())
+    argv
+}
+
+/// The command for `file`, from the client's variables, or why there is none.
+priv fn code_editor_command(
+    visual: str, editor: str, path: str, line: u32, file: str,
+) -> Result<(Vec<str>, str), str> needs { std.sys.Fs } {
+    let command: str = match code_pick_editor(visual, editor) {
+        .Some(c) => c,
+        .None => match code_find_editor(path) {
+            .Some(found) => code_quote(found),
+            .None => return .Err("No editor found: set VISUAL or EDITOR"),
+        },
+    }
+    let name: str = code_safe_label(code_base_name(code_first_word(command)))
+    .Ok((code_editor_argv(command, line, file), name))
+}
+
+/// Checks the file and works out the command. Runs on the reading task.
+priv fn code_edit_start(
+    root: str, file: CodeFile, visual: str, editor: str, path: str, line: u32,
+) -> Result<CodeEditStart, str> needs { std.sys.Fs, std.os.Libc } {
+    if !root.starts_with("/") {
+        return .Err("Cannot edit: the repository has no absolute path")
+    }
+    if code_check_edit(root, file.path) is .Some(why) {
+        return .Err("Cannot edit ${file.label}: ${why}")
+    }
+    match code_editor_command(visual, editor, path, line, std.path.join(root, file.path)) {
+        .Ok((argv, name)) => .Ok(CodeEditStart {
+            argv: argv.clone(),
+            name: name.clone(),
+            root: root.clone(),
+            path: file.path.clone(),
+            kind: file.kind,
+            label: file.label.clone(),
+        }),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// The new-side line to open at: the change last jumped to while it is in sight, else the first row
+/// in sight that has one; 0 when none does.
+priv fn code_edit_line(
+    diff: CodeDiff, row_line: [u32], changes: [u32], change_at: Option<u64>, top: u64, height: u64,
+) -> u32 {
+    let end: u64 = top + height
+    if change_at is .Some(k) && k < changes.len() {
+        let line: u64 = changes[k].to_u64()
+        if line >= top && line < end {
+            for i in code_row_at(row_line, line)..std.num.min(diff.rows.len(), row_line.len()) {
+                if row_line[i].to_u64() >= end { break }
+                if diff.rows[i].new_no != 0u32 { return diff.rows[i].new_no }
+            }
+        }
+    }
+    for i in code_row_at(row_line, top)..std.num.min(diff.rows.len(), row_line.len()) {
+        if row_line[i].to_u64() >= end { break }
+        if diff.rows[i].new_no != 0u32 { return diff.rows[i].new_no }
+    }
+    0u32
+}
+
+/// [[code_edit_line]] for what the view shows now.
+priv fn code_view_line(c: CodeView) -> u32 {
+    let drawn: bool = c.drawn is .Some(d) && d.version == c.version
+    if !drawn || c.pane.len() == 0u64 || c.diff.len() == 0u64 || c.selected >= c.files.len()
+        || c.diff[0u64].path != c.files[c.selected].path || c.drawn_path != c.diff[0u64].path
+    {
+        return 0u32
+    }
+    code_edit_line(
+        c.diff[0u64], c.row_line.view_of(), c.changes.view_of(), c.change_at,
+        code_top(c.pane[0u64]), c.pane[0u64].term.size().rows,
+    )
+}
+
+/// What to say about an editor's end, or nothing: that it could not run, or how it failed at once.
+/// `text` is the status as a terminal pane would show it.
+priv fn code_editor_toast(name: str, status: pty.ExitStatus, text: str, ran_ns: u64) -> str {
+    let code: u8 = dm_exit_status_to_u8(status)
+    if status.is_success() {
+        ""
+    } else if code == 127u8 {
+        "Could not start ${name}: not found"
+    } else if code == 126u8 {
+        "Could not start ${name}: not allowed to run"
+    } else if ran_ns < CODE_EDITOR_QUICK_NS {
+        "${name}: ${text}"
+    } else {
+        ""
+    }
+}
+
+priv fn code_env_get(env: [(str, str)], name: str) -> str {
+    for pair in env {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+/// Starts the editor with the client's environment, less what a shell of its own would not get.
+priv fn code_spawn_editor(
+    start: CodeEditStart, env: [(str, str)], size: vt.GridSize,
+) -> Result<ui.terminal.LocalSession, str> needs { pty.PtySys, std.os.Libc } {
+    let map: std.sys.EnvMap = try {
+        std.sys.EnvMap.from(env)?
+    } catch {
+        std.Malformed { .. } => return .Err("the client's environment is not usable"),
+    }
+    let scrub: BtEnvScrub = bt_scrub_shell_env(map)
+    let extra: Vec<(str, str)> = [
+        ("TERM_PROGRAM", "Vein"),
+        ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
+        ("PATH", code_abs_path(code_env_get(env, "PATH"))),
+        ("PWD", start.root.clone()),
+    ]
+    for pair in scrub.pin {
+        if pair.0 != "PATH" { extra.push((pair.0.clone(), pair.1.clone())) }
+    }
+    let unset: Vec<str> = scrub.unset.clone()
+    for name in BT_AGENT_ENV_NAMES {
+        unset.push(name.clone())
+    }
+    try {
+        .Ok(ui.terminal.LocalSession.spawn_in_env(
+            "/bin/sh", start.argv.view_of(), start.root, size, env, extra.view_of(), .None, move unset,
+        )?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("${std.text.show(std.sys.IoError { kind, path })}"),
+    }
+}
+
+// ---- the pane ----
+
+priv fn code_editor_pane(m: BtWinModel) -> Option<PaneId> {
+    if m.code.len() > 0u64 && m.code[0u64].editor is .Some(run) { .Some(run.pane) } else { .None }
+}
+
+/// Whether a pane is on screen.
+priv fn bt_pane_shown(m: BtWinModel, id: PaneId) -> bool {
+    if m.code_open { code_editor_pane(m) == .Some(id) } else { bt_pane_in_active_tab(m.ws, id) }
+}
+
+/// The pane that keys, the pointer and the input method go to, and where it is.
+priv fn bt_input_pane(m: BtWinModel) -> Option<(PaneId, ui.Rect)> {
+    if m.code_open {
+        match code_editor_pane(m) {
+            .Some(id) => .Some((id, code_layout_of(m).pane)),
+            .None => .None,
+        }
+    } else {
+        match ly_active_pane(m.ws) {
+            .Some(id) => .Some((id, bt_pane_rect_for(m, id))),
+            .None => .None,
+        }
+    }
+}
+
+/// Whether closing the only tab or pane would take a running editor along.
+priv fn bt_editor_guards_last(app: BtApp, wi: u64, only_pane: bool) -> bool {
+    if !app.cfg.confirm_close || code_editor_pane(app.wins[wi].model) is .None {
+        return false
+    }
+    let ws_tabs: u64 = app.wins[wi].model.ws.tabs.len()
+    ws_tabs == 1u64 && (!only_pane || app.wins[wi].model.panes.len() == 2u64)
+}
+
+priv fn bt_client_env(app: BtApp, group: u64) -> Vec<(str, str)> needs { std.sys.Env } {
+    if bt_find_group(app.groups, group) is .Some(i) {
+        app.groups[i].env.clone()
+    } else {
+        std.sys.Env.vars()
+    }
+}
+
+/// Starts the editor of a checked file in the diff's place.
+priv fn bt_code_open_editor(
+    mut app: BtApp, win_id: u64, move start: CodeEditStart, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi].model.code.len() == 0u64 || code_editor_pane(app.wins[wi].model) is .Some(_) {
+        return
+    }
+    let area: ui.Rect = code_layout_of(app.wins[wi].model).pane
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size: vt.GridSize = metrics.grid_for(area.w, area.h)
+    let state: ui.terminal.PaneState = bt_new_pane_state(app, wi, size)
+    let env: Vec<(str, str)> = bt_client_env(app, app.wins[wi].group)
+    let local: ui.terminal.LocalSession = match code_spawn_editor(start, env.view_of(), size) {
+        .Ok(local) => move local,
+        .Err(msg) => {
+            std.Log.log(.Warn, "vein", msg, [])
+            bt_set_toast(mut app, win_id, "Could not start ${start.name}", now_ns)
+            return
+        }
+    }
+    let mux_id: u64 = bt_add_local(mut app, move local, mux)
+    let pane: PaneId = ly_alloc_pane(mut app.wins[wi].model.ws)
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.panes.push(BtPaneEntry {
+        id: pane,
+        mux_id,
+        state: move state,
+        title: start.name.clone(),
+        cwd: start.root.clone(),
+        running: true,
+        exited_banner: false,
+        exit_status: "",
+        is_remote: false,
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+    })
+    app.wins[wi].model.code[0u64].editor = .Some(CodeEditorRun {
+        pane,
+        path: start.path.clone(),
+        kind: start.kind,
+        label: start.label.clone(),
+        name: start.name.clone(),
+        started_ns: now_ns,
+    })
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+/// For `--headless-mode code-edit`: what a running editor looks like, without one.
+priv fn bt_code_demo_editor(mut app: BtApp, win_id: u64, now_ns: u64) needs { ui.WindowHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi].model.code.len() == 0u64 || app.wins[wi].model.code[0u64].files.len() == 0u64 {
+        return
+    }
+    let area: ui.Rect = code_layout_of(app.wins[wi].model).pane
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size: vt.GridSize = metrics.grid_for(area.w, area.h)
+    let state: ui.terminal.PaneState = bt_new_pane_state(app, wi, size)
+    let file: CodeFile = code_copy_file(app.wins[wi].model.code[0u64].files[app.wins[wi].model.code[0u64].selected])
+    let text: str = "fn main() {\r\n    let total = 2\r\n}\r\n\x1b[94m~\r\n~\r\n~\x1b[0m\x1b[${size.rows};1H\"${file.label}\" 3L\x1b[2;5H"
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    state.feed(std.bytes.of_str(text).view_of(), now_ns, mut actions)
+    let pane: PaneId = ly_alloc_pane(mut app.wins[wi].model.ws)
+    app.wins[wi].model.panes.push(BtPaneEntry {
+        id: pane,
+        mux_id: 0u64,
+        state: move state,
+        title: "vim",
+        cwd: "",
+        running: false,
+        exited_banner: false,
+        exit_status: "",
+        is_remote: false,
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+    })
+    app.wins[wi].model.code[0u64].editor = .Some(CodeEditorRun {
+        pane,
+        path: file.path.clone(),
+        kind: file.kind,
+        label: file.label.clone(),
+        name: "vim",
+        started_ns: now_ns,
+    })
+}
+
+/// The editor ended: the diff comes back on the same file and reads the repository at once.
+priv fn bt_code_editor_exited(
+    mut app: BtApp, win_id: u64, pane: PaneId, status: pty.ExitStatus, text: str, mux: view BtMux, now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(run) = app.wins[wi].model.code[0u64].editor else { return }
+    let toast: str = code_editor_toast(run.name, status, text, dm_elapsed_ns(run.started_ns, now_ns))
+    let rows: u64 = code_layout_of(app.wins[wi].model).list_rows
+    if code_find_file(app.wins[wi].model.code[0u64].files.view_of(), run.path, run.kind) is .Some(at) {
+        let _ = code_select(mut app.wins[wi].model.code[0u64], at, rows)
+    }
+    app.wins[wi].model.code[0u64].editor = .None
+    app.wins[wi].model.code[0u64].want_scan = true
+    bt_close_pane_force(mut app, win_id, pane, mux, now_ns)
+    if !toast.is_empty() {
+        bt_set_toast(mut app, win_id, toast, now_ns)
+    }
+}
+
+/// One event the keymap did not take, while the editor is on screen. Keys and the pointer over it go
+/// to it as to any terminal; the list beside it only scrolls.
+priv fn bt_code_editor_event(
+    mut app: BtApp, win_id: u64, ev: ui.engine.HostEvent, ime_text: str, mux: view BtMux, now_ns: u64,
+) -> bool needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let .Some((pid, rect)) = bt_input_pane(app.wins[wi].model) else { return false }
+    let pointer: bool = ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_UP
+    if !pointer && ev.kind != ui.engine.EV_SCROLL {
+        let lx: f32 = app.wins[wi].pointer_x - rect.x
+        let ly: f32 = app.wins[wi].pointer_y - rect.y
+        bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
+        return bt_input_changed_view(app, win_id, pid)
+    }
+    if pointer {
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = ev.a.to_f32() / 16.0
+        app.wins[wi].pointer_y = ev.b.to_f32() / 16.0
+    }
+    let px: f32 = app.wins[wi].pointer_x
+    let py: f32 = app.wins[wi].pointer_y
+    let inside: bool = px >= rect.x && py >= rect.y
+    let bit: u8 = bt_button_bit(ev.mods)
+    let held: u8 = app.wins[wi].pane_buttons_down
+    let send: bool = if ev.kind == ui.engine.EV_DOWN {
+        if inside {
+            app.wins[wi].pane_buttons_down = held | bit
+            app.wins[wi].pane_capture_id = .Some(pid)
+        }
+        inside
+    } else if ev.kind == ui.engine.EV_MOVE {
+        held != 0u8 || inside
+    } else if ev.kind == ui.engine.EV_UP {
+        app.wins[wi].pane_buttons_down = held & (255u8 ^ bit)
+        if app.wins[wi].pane_buttons_down == 0u8 {
+            app.wins[wi].pane_capture_id = .None
+        }
+        (held & bit) != 0u8 || inside
+    } else {
+        inside || !app.wins[wi].has_ptr
+    }
+    if send {
+        let local: ui.engine.HostEvent = if pointer { bt_shift_ev_xy(ev, rect.x, rect.y) } else { ev }
+        bt_forward_ev_to_pane(mut app, win_id, pid, local, px - rect.x, py - rect.y, ime_text, mux, now_ns)
+        return ev.kind != ui.engine.EV_MOVE || bt_input_changed_view(app, win_id, pid)
+    }
+    let l: CodeLayout = code_layout_of(app.wins[wi].model)
+    if ev.kind == ui.engine.EV_SCROLL {
+        let _ = code_event(mut app.wins[wi], ev, ime_text, now_ns)
+    } else if ev.kind == ui.engine.EV_DOWN && bt_is_left_button(ev.mods)
+        && code_file_at(app.wins[wi].model.code[0u64], l, px, py) is .Some(file)
+    {
+        let other: bool = match app.wins[wi].model.code[0u64].editor {
+            .Some(run) => {
+                let f = app.wins[wi].model.code[0u64].files.view_of()
+                !(f[file].path == run.path && f[file].kind == run.kind)
+            }
+            .None => false,
+        }
+        if other {
+            bt_set_toast(mut app, win_id, CODE_CLOSE_EDITOR_TOAST, now_ns)
+        }
+    }
+    true
+}

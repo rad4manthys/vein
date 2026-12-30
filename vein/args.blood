@@ -34,6 +34,14 @@ priv enum DmHeadlessMode {
     AgentsPalette,
     /// `agents` after the "next agent" key.
     AgentsJump,
+    /// The Code view with changes.
+    Code,
+    /// The Code view of a repository with nothing changed.
+    CodeEmpty,
+    /// The Code view with a stand-in for a running editor; no process is started.
+    CodeEdit,
+    /// The Code view outside a repository.
+    CodeNoRepo,
 }
 
 priv struct DmArgs {
@@ -57,7 +65,7 @@ priv struct DmArgs {
 }
 
 priv fn dm_help_text() -> str {
-    "usage: vein [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --ws <url>            Attach to a remote /api/pty WebSocket URL\n  --auth-env <var>      Read the HTTP Authorization header value from env var <var> (for --ws)\n  --allow-insecure      Allow cleartext ws:// (and http:// resize) with --ws\n  --allow-private-ips   Allow loopback/private IP addresses with --ws\n  --server              Stay resident with no window; later `vein` windows open in this process\n                        (one crash then closes all of them)\n  --server-stop         Close the server and all of its windows\n  --standalone          Never hand the window to a server\n  --cmd <command>       Run a shell command instead of the interactive shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        --ws reads only clipboard_write,\n                        non-demo --screenshot only clipboard_write and shell)\n  --light               Override the configured theme with Blood Light\n  --dark                Override the configured theme with Crimson\n  --cols <n>            Target column count (window resizes after font measurement; default 100)\n  --rows <n>            Target row count (window resizes after font measurement; default 30)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, settings-text, palette, splits, agents, agents-palette, or agents-jump\n  -V, --version         Print version and exit\n  -h, --help            Print this help text\n"
+    "usage: vein [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --ws <url>            Attach to a remote /api/pty WebSocket URL\n  --auth-env <var>      Read the HTTP Authorization header value from env var <var> (for --ws)\n  --allow-insecure      Allow cleartext ws:// (and http:// resize) with --ws\n  --allow-private-ips   Allow loopback/private IP addresses with --ws\n  --server              Stay resident with no window; later `vein` windows open in this process\n                        (one crash then closes all of them)\n  --server-stop         Close the server and all of its windows\n  --standalone          Never hand the window to a server\n  --cmd <command>       Run a shell command instead of the interactive shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        --ws reads only clipboard_write,\n                        non-demo --screenshot only clipboard_write and shell)\n  --light               Override the configured theme with Blood Light\n  --dark                Override the configured theme with Crimson\n  --cols <n>            Target column count (window resizes after font measurement; default 100)\n  --rows <n>            Target row count (window resizes after font measurement; default 30)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, settings-text, palette, splits, agents, agents-palette, agents-jump, code, code-edit, code-empty, or code-norepo\n  -V, --version         Print version and exit\n  -h, --help            Print this help text\n"
 }
 
 priv fn dm_parse_headless_mode(raw: str) -> Option<DmHeadlessMode> {
@@ -65,6 +73,14 @@ priv fn dm_parse_headless_mode(raw: str) -> Option<DmHeadlessMode> {
         .Some(.Terminal)
     } else if raw == "settings" {
         .Some(.Settings)
+    } else if raw == "code" {
+        .Some(.Code)
+    } else if raw == "code-edit" {
+        .Some(.CodeEdit)
+    } else if raw == "code-empty" {
+        .Some(.CodeEmpty)
+    } else if raw == "code-norepo" {
+        .Some(.CodeNoRepo)
     } else if raw == "settings-text" {
         .Some(.SettingsText)
     } else if raw == "palette" {
@@ -242,7 +258,7 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
                 headless_mode = m
                 i += 2u64
             } else {
-                error = .Some("invalid value for --headless-mode (expected terminal, settings, settings-text, palette, splits, agents, agents-palette, or agents-jump)")
+                error = .Some("invalid value for --headless-mode (expected terminal, settings, settings-text, palette, splits, agents, agents-palette, agents-jump, code, code-edit, code-empty, or code-norepo)")
             }
         } else if arg.starts_with("-psn_") {
             i += 1u64

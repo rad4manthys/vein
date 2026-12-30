@@ -146,3 +146,7 @@ another 11-21 ms until the first window's answer was reused.
 Headless render of 1260 distinct CJK codepoints against ASCII of the same shape
 (`vein --cmd "cat FILE; sleep 0.2" --screenshot OUT.png`, wall time, n=9): M1 842 vs 379 ms,
 now 370 vs 351 ms.
+
+Desktop shells may react to the virtual monitor: Caelestia runs `ddcutil` at 100% of a core for a few seconds
+each time one is added or removed, which made window opening read 300 ms instead of 235. Between runs, wait
+until it has ended (`pgrep -x ddcutil`).

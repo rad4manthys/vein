@@ -16,6 +16,16 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "toml", source: .Blood }
+        // The Code view. `git` reads repositories without ever starting a process; `diff` and
+        // `walk` (inside `git`) declare C exports, hence `allow_ffi`.
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: [
+            "blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified",
+            "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified",
+            "blood_edit_find", "blood_edit_replace",
+        ] }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
     ]
     // No C sources of its own: FFI layers come from the vendored `ui`, `ui.terminal` and
     // `ui.desktop`, from `pty`, and from `std.os.Libc`.

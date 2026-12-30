@@ -1,0 +1,383 @@
+/// The changed files of the repository around a directory, for the Code view. Reading only, with
+/// Blood's `git` package: no process is started, so a repository's hooks, filters, `textconv` and
+/// `fsmonitor` never run.
+namespace vein
+
+priv const CODE_FILES_MAX: u64 = 5_000u64
+/// Counting `+` and `-` reads both sides of each file, so it stops after this much content or this
+/// many files; the rest of the list says `counted: false`.
+priv const CODE_COUNT_BYTES: u64 = 16_777_216u64
+priv const CODE_COUNT_FILES: u64 = 500u64
+priv const CODE_EXCLUDES_MAX: u64 = 1_048_576u64
+/// `pkg/git` fails the whole status on a changed file over this size.
+priv const CODE_STATUS_MAX: u64 = 67_108_864u64
+/// Up to this size a file that status could not hash is hashed here, to tell touched from changed.
+priv const CODE_HASH_MAX: u64 = 268_435_456u64
+
+/// The repository of `cwd` (any directory inside it) and what changed against `HEAD`.
+priv fn code_scan(cwd: str) -> Result<CodeSnapshot, CodeError>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
+{
+    try {
+        .Ok(code_scan_repo(cwd)?)
+    } catch {
+        git.Error.NotARepo => .Err(.NoRepository),
+        git.Error.BadGitFile => .Err(code_failed("a .git file or config is malformed")),
+        git.Error.ObjectTooLarge { size } => .Err(code_failed("a changed file is over ${size} bytes")),
+        git.Error.UnsupportedFormat => .Err(code_failed("unsupported repository format")),
+        git.Error.Index { error } => .Err(code_failed("unreadable index: ${error}")),
+        std.sys.IoError { path, .. } => .Err(code_failed("could not read ${path}")),
+        other => .Err(code_failed("${other}")),
+    }
+}
+
+priv fn code_failed(why: str) -> CodeError { .Failed(code_safe_label(why)) }
+
+priv fn code_scan_repo(cwd: str) -> CodeSnapshot
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { git.Error, std.sys.IoError }
+{
+    let began: u64 = std.sys.Clock.now()
+    let repo: git.Repo = git.discover(cwd)?
+    if repo.bare { fail git.Error.NotARepo }
+    let excludes: walk.Ignore = code_global_excludes()
+    let entries: Vec<git.status.Entry> = code_mend(repo, move code_status(repo)?, excludes)?
+    let files: Vec<CodeFile> = []
+    for e in entries {
+        if e.worktree is .Untracked && code_excluded(excludes, e.path) { continue }
+        files.push(code_file(e))
+    }
+    files.sort_by(|a: CodeFile, b: CodeFile| -> std.Ordering {
+        let ga: u8 = code_group(a.kind)
+        let gb: u8 = code_group(b.kind)
+        if ga != gb { return if ga < gb { .Less } else { .Greater } }
+        a.path.cmp(b.path)
+    })
+    let more: u64 = 0u64
+    if files.len() > CODE_FILES_MAX {
+        more = files.len() - CODE_FILES_MAX
+        files = files.slice(0u64, CODE_FILES_MAX)
+    }
+    code_count(repo, mut files)?
+    CodeSnapshot {
+        root: repo.root.clone(),
+        branch: code_safe_label(code_branch(repo)?),
+        files: files,
+        more: more,
+        took_ns: std.sys.Clock.now() - began,
+    }
+}
+
+/// Status shows `pkg/git` a stand-in for each worktree file it refuses to hash: a small regular
+/// file that cannot match, so the entry reads as changed. Git's own files are never replaced.
+priv layer CodeBigFiles(root: str, git_dir: str, common_dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .ReadNonBlockNoFollow && path.starts_with(root)
+            && !path.starts_with(git_dir) && !path.starts_with(common_dir)
+            && std.sys.Fs.lstat(path)?.len > CODE_STATUS_MAX
+        {
+            return std.sys.Fs.open(std.path.join(git_dir, "HEAD"), how)?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn code_status(repo: git.Repo) -> Vec<git.status.Entry>
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError }
+{
+    try {
+        git.status.status(repo, git.status.Options.default())?
+    } catch {
+        git.Error.ObjectTooLarge { .. } => code_status_big(repo)?,
+        other => fail other,
+    }
+}
+
+/// Status again with the big files stood in, then each of those is checked against the index: a
+/// different size is a change; the same size is hashed here, so a merely touched file drops out.
+priv fn code_status_big(repo: git.Repo) -> Vec<git.status.Entry>
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError }
+{
+    let found: Vec<git.status.Entry> = provide {
+        CodeBigFiles("${repo.root}/", "${repo.git_dir}", "${repo.common_dir}")
+    } {
+        git.status.status(repo, git.status.Options.default())?
+    }
+    let ix: git.index.Index = code_index(repo)?
+    let out: Vec<git.status.Entry> = []
+    for e in found {
+        let entry: git.status.Entry = e.clone()
+        if entry.worktree is .Modified && code_big_untouched(repo, ix, entry.path)? {
+            entry.worktree = .Unchanged
+            if entry.index is .Unchanged { continue }
+        }
+        out.push(entry)
+    }
+    out
+}
+
+priv fn code_index(repo: git.Repo) -> git.index.Index
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError }
+{
+    git.index.read_with(repo.git_dir, git.index.Options.all_with_oids()) catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        other => fail git.Error.Index { error: other },
+    }
+}
+
+/// Puts right the two things `pkg/git`'s status gets wrong. It looks for a name that is not UTF-8
+/// by its lossy spelling, so calls that file deleted; and it never looks inside a submodule.
+priv fn code_mend(
+    repo: git.Repo, move found: Vec<git.status.Entry>, excludes: walk.Ignore,
+) -> Vec<git.status.Entry> needs { std.sys.Fs, std.os.Libc } fails { git.Error, std.sys.IoError } {
+    let odd: bool = found.any(|e: git.status.Entry| -> bool { e.worktree is .Deleted && e.path.contains("\u{fffd}") })
+    // The index is read again only for a repository that needs it.
+    if !odd && !std.sys.Fs.exists(std.path.join(repo.root, ".gitmodules"))? { return found }
+    let ix: git.index.Index = code_index(repo)?
+    let lossy: std.Map<str, Vec<u64>> = std.Map.new()
+    if odd {
+        for i in 0u64..ix.len() {
+            let .Some(entry) = ix.entry(i) else { continue }
+            let name: str = std.text.from_utf8_lossy(entry.path(ix))
+            // Only names the lossy spelling changed: one that holds U+FFFD itself is fine.
+            if std.bytes.eq(std.bytes.of_str(name).view_of(), entry.path(ix)) { continue }
+            let at: Vec<u64> = lossy.get_cloned(name) ?? []
+            at.push(i)
+            lossy.insert(name, at)
+        }
+    }
+    let out: Vec<git.status.Entry> = []
+    for e in found {
+        let entry: git.status.Entry = e.clone()
+        if entry.worktree is .Deleted && lossy.get_view(entry.path) is .Some(at) {
+            match code_raw_states(repo, ix, at.view_of())? {
+                .Same => {
+                    if entry.index is .Unchanged { continue }
+                    entry.worktree = .Unchanged
+                }
+                .Changed => entry.worktree = .Modified,
+                .Gone => {}
+            }
+        }
+        out.push(entry)
+    }
+    if ix.has_gitlinks() {
+        for i in 0u64..ix.len() {
+            let .Some(link) = ix.entry(i) else { continue }
+            if (link.mode & 0xF000u32) != CODE_MODE_SUBMODULE || !link.stage0() || link.skip_worktree() { continue }
+            let .Some(oid) = ix.entry_oid(i) else { continue }
+            let path: str = std.text.from_utf8_lossy(link.path(ix))
+            let had: Option<u64> = .None
+            for k in 0u64..out.len() {
+                if out[k].path == path { had = .Some(k) }
+            }
+            if had is .Some(k) && !(out[k].worktree is .Unchanged) { continue }
+            if !code_sub_changed(repo.root, path, oid, excludes) { continue }
+            match had {
+                .Some(k) => out[k].worktree = .Modified,
+                .None => out.push(git.status.Entry {
+                    path: path, index: .Unchanged, worktree: .Modified, conflict: .None,
+                }),
+            }
+        }
+    }
+    out
+}
+
+/// Whether `path` is only the lossy spelling of a name in the index that is not UTF-8, so nothing
+/// can be read by it. A name that really holds U+FFFD is in the index as written.
+priv fn code_odd_name(ix: git.index.Index, path: str) -> bool {
+    if !path.contains("\u{fffd}") || ix.find(std.bytes.of_str(path).view_of()) is .Some(_) { return false }
+    for i in 0u64..ix.len() {
+        let .Some(entry) = ix.entry(i) else { continue }
+        if std.text.from_utf8_lossy(entry.path(ix)) == path { return true }
+    }
+    false
+}
+
+/// What the files behind one lossy name came to, taken together.
+priv fn code_raw_states(repo: git.Repo, ix: git.index.Index, at: [u64]) -> CodeRawState
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError }
+{
+    let written_s: i64 = std.sys.Fs.stat(repo.index_path())?.modified.ns / 1_000_000_000i64
+    let same: u64 = 0u64
+    for i in at {
+        match code_raw_state(repo.root, ix, i, written_s) {
+            .Changed => return .Changed,
+            .Same => same += 1u64,
+            .Gone => {}
+        }
+    }
+    if same == at.len { .Same } else { .Gone }
+}
+
+/// Whether a checked out submodule is at another commit than the index says, or has a status of
+/// its own (its untracked files count, as they do for `git status`). One level only.
+priv fn code_sub_changed(root: str, rel: str, oid: git.Oid, excludes: walk.Ignore) -> bool
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let now: CodeBlob = code_read_disk(root, rel, 0u64)
+    if !now.problem.is_empty() { return true }
+    if now.mode != CODE_MODE_SUBMODULE { return false }
+    let want: Vec<u8> = std.bytes.of_str("Subproject commit ${oid.to_hex()}\n")
+    if !std.bytes.eq(now.data.view_of(), want.view_of()) { return true }
+    match code_sub_dirty(std.path.join(root, rel), excludes) {
+        .Some((tracked, untracked)) => tracked || untracked,
+        .None => true,
+    }
+}
+
+/// Whether the repository at `path` has changes to tracked files, and untracked ones.
+/// `.None` when its status cannot be read.
+priv fn code_sub_dirty(path: str, excludes: walk.Ignore) -> Option<(bool, bool)> needs { std.sys.Fs } {
+    let found: Option<Vec<git.status.Entry>> = try code_sub_status(path)
+    let .Some(entries) = move found else { return .None }
+    let tracked: bool = false
+    let untracked: bool = false
+    for e in entries {
+        if !(e.worktree is .Untracked) {
+            tracked = true
+        } else if !code_excluded(excludes, e.path) {
+            untracked = true
+        }
+    }
+    .Some((tracked, untracked))
+}
+
+priv fn code_sub_status(path: str) -> Vec<git.status.Entry>
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError }
+{
+    code_status(git.discover(path)?)?
+}
+
+priv fn code_big_untouched(repo: git.Repo, ix: git.index.Index, path: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let full: str = std.path.join(repo.root, path)
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(full)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        other => fail other,
+    }
+    if st.len <= CODE_STATUS_MAX || st.len > CODE_HASH_MAX { return false }
+    let .Some(at) = ix.find(path) else { return false }
+    let .Some(entry) = ix.entry(at) else { return false }
+    let executable: bool = (st.mode & 0o100u16) != 0u16
+    if entry.size.to_u64() != st.len || executable != ((entry.mode & 0o100u32) != 0u32) { return false }
+    let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(full, CODE_HASH_MAX)?
+    ix.entry_oid(at) == .Some(git.Oid.hash_object(ix.object, .Blob, data.view_of()))
+}
+
+/// `pkg/git` reads `.gitignore` and `info/exclude` but not the user's global excludes, so without
+/// this the list shows files Git hides. Only the default place is read, not `core.excludesFile`.
+priv fn code_global_excludes() -> walk.Ignore needs { std.sys.Env, std.sys.Fs } {
+    let config: str = match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
+        .Some(dir) => dir,
+        .None => std.path.join(std.sys.Env.var("HOME") ?? "", ".config"),
+    }
+    try {
+        let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(std.path.join(config, "git/ignore"), CODE_EXCLUDES_MAX)?
+        code_excludes(raw.view_of())
+    } catch {
+        std.sys.IoError { .. } => walk.Ignore.empty(),
+    }
+}
+
+priv fn code_excludes(data: [u8]) -> walk.Ignore {
+    let rules: walk.Ignore = walk.Ignore.empty()
+    rules.add_bytes_tiered("", walk.BaseKind.UnderRoot, data, walk.Tier.Global)
+    rules
+}
+
+/// Whether `rules` hide `path`, itself or through one of its directories.
+priv fn code_excluded(rules: walk.Ignore, path: str) -> bool {
+    let n: u64 = path.len()
+    let at: u64 = std.bytes.find_byte(path, 0u64, n, '/')
+    while at < n {
+        if rules.ignored(path[0u64..at], walk.EntryKind.Dir) { return true }
+        at = std.bytes.find_byte(path, at + 1u64, n, '/')
+    }
+    !path.ends_with("/") && rules.ignored(path, walk.EntryKind.File)
+}
+
+priv fn code_group(kind: CodeKind) -> u8 {
+    match kind {
+        .Conflict => 0u8,
+        .Untracked => 2u8,
+        .Modified | .Added | .Deleted | .TypeChanged => 1u8,
+    }
+}
+
+/// The kind says what the file is against `HEAD`; `staged` and `unstaged` say where the change is.
+priv fn code_file(e: git.status.Entry) -> CodeFile {
+    let conflict: bool = !(e.conflict is .None)
+    let untracked: bool = e.worktree is .Untracked
+    let kind: CodeKind = if conflict {
+        .Conflict
+    } else if untracked {
+        .Untracked
+    } else if e.worktree is .Deleted || e.index is .Deleted {
+        .Deleted
+    } else if e.index is .Added || e.worktree is .Added {
+        .Added
+    } else if e.index is .TypeChanged || e.worktree is .TypeChanged {
+        .TypeChanged
+    } else {
+        .Modified
+    }
+    CodeFile {
+        path: e.path.clone(),
+        label: code_safe_label(e.path),
+        kind: kind,
+        staged: !conflict && !(e.index is .Unchanged),
+        unstaged: conflict || !(e.worktree is .Unchanged),
+        added: 0u32,
+        removed: 0u32,
+        counted: false,
+    }
+}
+
+priv fn code_branch(repo: git.Repo) -> str needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if git.refs.head_branch(repo)? is .Some(name) { return name }
+    match git.refs.resolve_head(repo)? {
+        .Some(id) => id.short_hex(7u64),
+        .None => "",
+    }
+}
+
+/// The object store and the tree of `HEAD` (`.None` before the first commit).
+priv fn code_head_tree(
+    repo: git.Repo, mut store: git.object.Store,
+) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match git.refs.resolve_head(repo)? {
+        .Some(id) => .Some(store.peel_to_tree(id)?),
+        .None => .None,
+    }
+}
+
+priv fn code_count(repo: git.Repo, mut files: Vec<CodeFile>)
+    needs { std.sys.Fs, std.os.Libc } fails { git.Error, std.sys.IoError }
+{
+    if files.is_empty() { return }
+    let store: git.object.Store = git.object.Store.open(repo)?
+    let tree: Option<git.Oid> = code_head_tree(repo, mut store)?
+    let spent: u64 = 0u64
+    let ix: Option<git.index.Index> = if files.any(|f: CodeFile| -> bool { f.path.contains("\u{fffd}") }) {
+        .Some(code_index(repo)?)
+    } else {
+        .None
+    }
+    for i in 0u64..files.len() {
+        if spent >= CODE_COUNT_BYTES || i >= CODE_COUNT_FILES { return }
+        // A nested repository is listed as `dir/`: there is nothing to count.
+        if files[i].path.ends_with("/") { continue }
+        if ix is .Some(index) && code_odd_name(index, files[i].path) { continue }
+        let (old, new) = code_sides(repo.root, mut store, tree, files[i], CODE_COLOUR_MAX)
+        spent += old.data.len() + new.data.len()
+        if !code_comparable(old, new) { continue }
+        let edits: Vec<diff.Edit> = diff.diff_lines(old.data.view_of(), new.data.view_of())
+        let stats: diff.Stats = diff.stats(edits.view_of())
+        files[i].added = stats.added.to_u32()
+        files[i].removed = stats.deleted.to_u32()
+        files[i].counted = true
+    }
+}
