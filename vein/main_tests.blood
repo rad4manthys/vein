@@ -1362,6 +1362,7 @@ priv layer MultiPaneLayers = {
     std.sys.Poll.Test,
     std.sys.Random.Fixed,
     std.sys.TlsRoots.Empty,
+    tls.Disabled,
     http.LiteralLookup,
     ui.desktop.Host.Memory,
     std.Log.Null,
@@ -2088,5 +2089,33 @@ test "a font pick indexes the listed families and a missing family is reported o
             bt_report_missing_font(mut app, 0u64)
             assert app.wins[0u64].model.toast == want
         }
+    }
+}
+
+test "closing a tab's only pane asks to close the tab, or the window when it is the last tab" {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        app.cfg.confirm_close = true
+        app.wins[0u64].model.panes[0u64].running = true
+        app.wins[0u64].model.panes[1u64].running = true
+        let p0 = app.wins[0u64].model.panes[0u64].id
+        let p1 = app.wins[0u64].model.panes[1u64].id
+
+        bt_request_close_pane(mut app, 1u64, p0, mux, 10u64)
+        assert app.wins[0u64].model.overlay is .Confirm { kind: .ClosePane(_), .. }
+        app.wins[0u64].model.overlay = .None
+
+        bt_close_pane_force(mut app, 1u64, p1, mux, 11u64)
+        assert ly_new_tab(mut app.wins[0u64].model.ws) is .Some(_)
+        bt_request_close_pane(mut app, 1u64, p0, mux, 12u64)
+        assert app.wins[0u64].model.overlay is .Confirm { kind: .CloseTab(_), .. }
+        app.wins[0u64].model.overlay = .None
+
+        let _ = ly_close_tab(mut app.wins[0u64].model.ws, 1u64)
+        bt_request_close_pane(mut app, 1u64, p0, mux, 13u64)
+        assert app.wins[0u64].model.overlay is .Confirm { kind: .CloseWindow, .. }
     }
 }

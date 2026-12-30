@@ -628,6 +628,7 @@ test "quick terminal clears state on EV_HIDDEN and leaves a rejected show hidden
         std.sys.Poll.Test,
         std.sys.Random.Fixed,
         std.sys.TlsRoots.Empty,
+        tls.Disabled,
         http.LiteralLookup,
         ui.desktop.Host.Memory,
         std.Log.Null,

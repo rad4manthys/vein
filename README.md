@@ -157,7 +157,7 @@ Method and earlier results: [docs/BENCHMARKING.md](docs/BENCHMARKING.md).
 
 You need Linux with Wayland, a Vulkan driver, `clang`, and the development files for wayland-client, xkbcommon, xcb, HarfBuzz, Fontconfig, FreeType and D-Bus.
 
-1. Install [Blood](https://blood-lang.org). This project pins version 0.0.26.
+1. Install [Blood](https://blood-lang.org). This project pins version 0.0.27.
 2. Download `wgpu-linux-x86_64-release.zip` from [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) and unpack it into `~/.local/wgpu-native`, so that `include/` and `lib/` sit directly inside.
 3. Build and run:
 
@@ -200,4 +200,4 @@ Options, background mode and agent badges in detail: [vein/README.md](vein/READM
 
 ## Credits and licence
 
-MIT, see [LICENSE](LICENSE). Vein is derived from `apps/bterm` in [Blood](https://github.com/anomalyco/blood) v0.0.26 by Anomaly, and includes modified copies of its `ui`, `vt` and `terminal` packages. The changes are listed in [vendor/PATCHES.md](vendor/PATCHES.md) and third-party notices are in [vendor/THIRD-PARTY-NOTICES.md](vendor/THIRD-PARTY-NOTICES.md).
+MIT, see [LICENSE](LICENSE). Vein is derived from `apps/bterm` in [Blood](https://github.com/anomalyco/blood) v0.0.26 by Anomaly (updated to v0.0.27), and includes modified copies of its `ui`, `vt` and `terminal` packages. The changes are listed in [vendor/PATCHES.md](vendor/PATCHES.md) and third-party notices are in [vendor/THIRD-PARTY-NOTICES.md](vendor/THIRD-PARTY-NOTICES.md).

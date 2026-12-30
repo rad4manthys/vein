@@ -14,6 +14,7 @@ Package {
         Dep { name: "vt" }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "toml", source: .Blood }
         // The Code view. `git` reads repositories without ever starting a process; `diff` and

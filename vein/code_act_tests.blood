@@ -281,7 +281,7 @@ priv fn cact_open(mut app: BtApp, dir: str, editor: str) -> bool
 }
 
 priv fn cact_type(mut app: BtApp, ch: i32)
-    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
 {
     let mux: BtMux = BtMux.None
     defer bt_mux_release(move mux)
@@ -315,7 +315,7 @@ priv fn cact_wait_text(mut app: BtApp, want: str) -> bool
 test "c runs git commit in the diff's place; only a failed one waits for a key" {
     provide {
         ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Host,
-        ui.desktop.Host.Memory, std.Log.Null, http.LiteralLookup,
+        ui.desktop.Host.Memory, std.Log.Null, http.LiteralLookup, tls.Disabled,
     } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-act")?
         let dir: str = tmp.path()
@@ -407,7 +407,7 @@ test "c runs git commit in the diff's place; only a failed one waits for a key" 
 test "copying from the diff gives the file's text, without numbers and signs" {
     provide {
         ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Host,
-        ui.desktop.Host.Memory, std.Log.Null, http.LiteralLookup,
+        ui.desktop.Host.Memory, std.Log.Null, http.LiteralLookup, tls.Disabled,
     } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-act")?
         let dir: str = tmp.path()

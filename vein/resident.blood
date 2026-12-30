@@ -74,7 +74,7 @@ priv fn bt_open_pane_transport(
     move agent: Option<BtAgentEnv>,
     mut shell: BtShellChoice,
 ) -> Result<DmTransport, str>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
 {
     let .Some(gi) = bt_find_group(app.groups, group) else {
         return dm_open_transport_in(mode, .None, size, cwd, enable_si, login_shell, mut pane, now_ns, mut actions, mut shell, false, move agent)
@@ -124,7 +124,7 @@ priv fn bt_reply(mux: view BtMux, conn: u64, move reply: VsReply, close: bool) n
 }
 
 priv fn bt_open_group(mut app: BtApp, mux: view BtMux, conn: u64, move open: VsOpen, at_ns: u64, now_ns: u64)
-    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, BtWinHostSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, BtWinHostSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
 {
     let VsOpen { cols, rows, theme, cwd, cmd, env } = move open
     let display: str = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
@@ -180,7 +180,7 @@ priv fn bt_open_group(mut app: BtApp, mux: view BtMux, conn: u64, move open: VsO
 
 /// Acts on the requests the worker delivered, then answers the clients whose windows closed.
 priv fn bt_serve_clients(mut app: BtApp, mux: view BtMux, now_ns: u64)
-    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, BtWinHostSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, BtWinHostSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
 {
     if !app.server {
         return

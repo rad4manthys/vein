@@ -310,6 +310,7 @@ test "vein repos: each pane lists what its own sessions worked in, newest first"
         std.sys.Poll.Test,
         std.sys.Random.Fixed,
         std.sys.TlsRoots.Empty,
+        tls.Disabled,
         http.LiteralLookup,
         ui.desktop.Host.Memory,
         std.Log.Null,

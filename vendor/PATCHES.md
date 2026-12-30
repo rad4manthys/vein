@@ -1,8 +1,9 @@
 # Vendored packages and local changes
 
-Source: https://github.com/anomalyco/blood at tag v0.0.26 (commit 5e39bf1), MIT (`LICENSE` here;
+Source: https://github.com/anomalyco/blood at tag v0.0.27 (commit 635fdfc), MIT (`LICENSE` here;
 third-party notices in `THIRD-PARTY-NOTICES.md`). Everything else comes from `.Blood` at the pinned
-toolchain (`package.lock`). `../vein` is derived from `apps/bterm` of the same tag.
+toolchain (`package.lock`). `../vein` is derived from `apps/bterm` at v0.0.26, with two later fixes
+from it (close-pane scope, unfocus of a hidden window).
 
 ## Why each directory is here
 
@@ -15,7 +16,8 @@ toolchain (`package.lock`). `../vein` is derived from `apps/bterm` of the same t
 ## Manifests
 
 - `ui/package.blood`, `ui/render_plan/package.blood`, `ui/terminal/package.blood`,
-  `terminal/package.blood`: dependencies outside this workspace gained `source: .Blood`.
+  `terminal/package.blood`: dependencies outside this workspace gained `source: .Blood` (including
+  `tls` in `ui/terminal`).
 
 ## Linux text (`ui/linux/`)
 
@@ -25,7 +27,9 @@ toolchain (`package.lock`). `../vein` is derived from `apps/bterm` of the same t
   and measuring cannot pick different faces.
 - `text_linux.c`: a shaped run cut short by a face that cannot be opened is not cached.
 - `fc_linux.h`: `family:italic` / `family:bold-italic` specs resolve by `FC_SLANT` and `FC_WEIGHT`,
-  accepting only a static, slanted face of that family.
+  accepting only a static, slanted face of that family. Upstream's check that `monospace:italic` is refused
+  (`linux_shell_tests.blood`, `return 10`) therefore fails here. Those C probes include `pkg/ui/...`, so run
+  them in a copy of the tree with `pkg` linked to `vendor`.
 - `wgpu_linux.c`: instance limited to the Vulkan backend (startup); present mode Mailbox when the
   surface has it, else Fifo (`BLOOD_UI_PRESENT_MODE` overrides, for measurement);
   `BLOOD_UI_STARTUP_TRACE=1` prints startup step times.
@@ -36,7 +40,8 @@ toolchain (`package.lock`). `../vein` is derived from `apps/bterm` of the same t
 - `shaders.wgsl.inc`, `ui_linux.h`: colour glyph flag (bit 15 of `clip_ix`) and atlas API.
 - `fallback_test.c`, `../linux_fallback_tests.blood` (new): selection, face reuse, italic lookup and cache bound.
 - `../linux_shell_tests.blood`: C probes follow the new `shape`/`emit_range`/`emit_wrapped`
-  signatures (`size_milli` replaces the fallback font pointer). Assertions unchanged.
+  signatures (`size_milli` replaces the fallback font pointer in `emit_range`; `emit_line` and
+  `emit_wrapped` lost it). Assertions unchanged.
 
 ## Resident mode and idle wakeups (`ui/linux/`)
 

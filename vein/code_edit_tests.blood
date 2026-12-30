@@ -199,7 +199,7 @@ priv fn cedt_rows(c: CodeView) -> str {
 test "a script runs as the editor in the diff's place, and the diff comes back with its change" {
     provide {
         ui.WindowHost, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Host,
-        ui.desktop.Host.Memory, std.Log.Null, http.LiteralLookup,
+        ui.desktop.Host.Memory, std.Log.Null, http.LiteralLookup, tls.Disabled,
     } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-edit")?
         let dir: str = tmp.path()

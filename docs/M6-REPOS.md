@@ -67,4 +67,3 @@ with changes are shown.
   the selected one scans within 5 ms and no other costs more than `150 / n` ms; past those ceilings it is more.
 - **One read runs at a time.** A read that never returns (a dead network mount named by an agent) stops all
   reading in Code until Vein is restarted.
-

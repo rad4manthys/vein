@@ -1,7 +1,7 @@
 # Status
 
 2026-12-29: M1 (foundation and Linux polish): `vein/` app from bterm; vendored `ui`, `vt`,
-`terminal` (`vendor/PATCHES.md`); toolchain 0.0.26; Crimson theme, font fallback, colour emoji.
+`terminal` (`vendor/PATCHES.md`); toolchain 0.0.27; Crimson theme, font fallback, colour emoji.
 
 2026-12-29: M2a: fallback stall fixed; `bench/run.sh`; shell starts before GPU setup (248 -> 6 ms);
 key to present p50 8.5 -> 0.3 ms.
@@ -32,18 +32,21 @@ repository, 0.1 s with 6,000 changed files; the line being read stays put while 
 states match Git on 30 local repositories. Independent test pass done; its findings are fixed or listed below.
 Printing speed, window opening (235 ms against 249, noise) and memory unchanged against the last build.
 
-2026-12-30: M5 (`docs/M5-REVIEW.md`) built, not committed or installed: in Code `s` stages the file, `u` unstages,
+2026-12-30: M5 (`docs/M5-REVIEW.md`) built and installed: in Code `s` stages the file, `u` unstages,
 `c` runs plain `git commit` in the diff's place, and copying from a diff leaves out numbers and signs and
 keeps tabs. Fixed
 after it: a folder that had stopped being a repository could send those writes to the repository around it. A
 test-only driver build that scripts a window is in `target/dev/` (not tracked).
 
-2026-12-30: M6 (`docs/M6-REPOS.md`) built, not committed or installed: hook events tell which repositories each
+2026-12-30: M6 (`docs/M6-REPOS.md`) built and installed: hook events tell which repositories each
 pane's agent works in; Code lists all of them with changes in one list, `[`/`]` between them, and looks two
 folders down when it knows of none. Every key acts on the selected file's repository. A `.git` counts only
 when Git would accept it (an empty `~/.git` showed up as a broken repository). Hook on a 100 kB command:
 3.7 ms median against 2.8 before M6, and 6.6 ms when 512 empty `.git` directories are planted along 32 paths.
-Tests `vein` pass; headless only, no real agent session.
+Tests `vein` pass, and a real agent session editing two repositories listed both and committed only in the chosen one.
+
+2026-12-30: moved to Blood 0.0.27. Printing speed, window opening, memory and idle use unchanged; cold build
+45.9 s against 42.8. Closing a tab's only pane now asks "Close tab?" or "Close window?".
 
 Gate: check ok; tests `vein`, `ui.terminal`, `ui.kit`, Linux fallback pass; `blood lint` exits 1
 on upstream warnings only. Upstream `ui` tests (`vendor/PATCHES.md`): 5 fail, 4 of them also on the

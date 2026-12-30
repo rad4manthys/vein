@@ -9,7 +9,7 @@ The owner replaces Alacritty + tmux for daily agent work with one window that is
 ## Decisions
 
 - Own application on top of Blood's MIT packages (`vt`, `ui`, `ui.terminal`, `pty`), started from `apps/bterm` at tag v0.0.26. Keep the MIT notice. Do not write a VT parser from scratch: the stock one already beats Alacritty on most of vtebench.
-- Toolchain pinned to Blood 0.0.26. Packages we patch are vendored at that tag, with every local change listed in `vendor/PATCHES.md`.
+- Toolchain pinned to Blood 0.0.27. Packages we patch are vendored at that tag, with every local change listed in `vendor/PATCHES.md`.
 - Agent state comes only from explicit events (hooks, OSC sequences, process exit). Never infer "finished" from silence.
 - "Fastest" is a benchmark result against named terminals and versions, never a slogan.
 
